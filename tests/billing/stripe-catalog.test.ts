@@ -581,3 +581,93 @@ describe("Stripe payments, invoices and refunds", () => {
     await expect(polar.listInvoices("c")).rejects.toThrow(/can't list invoices/);
   });
 });
+
+describe("Stripe coupons and promotion codes", () => {
+  it("creates percent and amount coupons, validates the input, lists by metadata and deletes", async () => {
+    queue({ id: "co_1", name: "Launch", percent_off: 20, duration: "repeating", duration_in_months: 3, times_redeemed: 0, valid: true, metadata: { app: "stickers" } });
+    const coupon = await adapter.catalog!.createCoupon!({ name: "Launch", percentOff: 20, duration: "repeating", durationInMonths: 3, productIds: ["prod_a"], redeemBy: new Date(1_800_000_000_000), metadata: { app: "stickers" } });
+    expect(coupon).toMatchObject({ id: "co_1", percentOff: 20, duration: "repeating", durationInMonths: 3, valid: true });
+    expect(form(calls[0].body)).toEqual({
+      duration: "repeating",
+      name: "Launch",
+      percent_off: "20",
+      duration_in_months: "3",
+      redeem_by: "1800000000",
+      "applies_to[products][0]": "prod_a",
+      "metadata[app]": "stickers",
+    });
+
+    queue({ id: "co_2", amount_off: 500, currency: "usd", duration: "once" });
+    await adapter.catalog!.createCoupon!({ amountOff: 500, currency: "USD" });
+    expect(form(calls[1].body)).toEqual({ duration: "once", amount_off: "500", currency: "usd" });
+
+    await expect(adapter.catalog!.createCoupon!({ percentOff: 10, amountOff: 5, currency: "usd" })).rejects.toThrow(/exactly one/);
+    await expect(adapter.catalog!.createCoupon!({ amountOff: 5 })).rejects.toThrow(/currency/);
+    await expect(adapter.catalog!.createCoupon!({})).rejects.toThrow(/exactly one/);
+
+    queue({ data: [{ id: "co_1", duration: "once", metadata: { app: "stickers" } }, { id: "co_3", duration: "once", metadata: { app: "menus" } }], has_more: false });
+    expect((await adapter.catalog!.listCoupons!({ metadata: { app: "stickers" } })).map((c) => c.id)).toEqual(["co_1"]);
+
+    queue({ id: "co_1", deleted: true });
+    await adapter.catalog!.deleteCoupon!("co_1");
+    expect(calls[3]).toMatchObject({ method: "DELETE", url: "https://api.stripe.com/v1/coupons/co_1" });
+  });
+
+  it("creates, lists and archives promotion codes, reading either API shape for the coupon", async () => {
+    queue({ id: "promo_1", code: "LAUNCH20", coupon: { id: "co_1", duration: "once" }, active: true, max_redemptions: 100, times_redeemed: 0, expires_at: 1_800_000_000 });
+    const promo = await adapter.catalog!.createPromotionCode!({
+      couponId: "co_1",
+      code: "LAUNCH20",
+      maxRedemptions: 100,
+      expiresAt: new Date(1_800_000_000_000),
+      firstTimeOnly: true,
+      minimumAmount: 1000,
+      minimumAmountCurrency: "USD",
+      metadata: { app: "stickers" },
+    });
+    expect(promo).toMatchObject({ id: "promo_1", code: "LAUNCH20", couponId: "co_1", active: true, maxRedemptions: 100 });
+    expect(promo.expiresAt).toEqual(new Date(1_800_000_000_000));
+    expect(form(calls[0].body)).toEqual({
+      "promotion[type]": "coupon",
+      "promotion[coupon]": "co_1",
+      code: "LAUNCH20",
+      max_redemptions: "100",
+      expires_at: "1800000000",
+      "restrictions[first_time_transaction]": "true",
+      "restrictions[minimum_amount]": "1000",
+      "restrictions[minimum_amount_currency]": "usd",
+      "metadata[app]": "stickers",
+    });
+
+    queue({ data: [{ id: "promo_2", code: "X", promotion: { type: "coupon", coupon: "co_9" }, active: true, metadata: { app: "stickers" } }], has_more: false });
+    const codes = await adapter.catalog!.listPromotionCodes!({ active: true, couponId: "co_9", metadata: { app: "stickers" } });
+    expect(codes[0].couponId).toBe("co_9");
+    expect(calls[1].url).toBe("https://api.stripe.com/v1/promotion_codes?active=true&coupon=co_9&limit=100");
+
+    queue({ id: "promo_1", active: false });
+    await adapter.catalog!.archivePromotionCode!("promo_1");
+    expect(form(calls[2].body)).toEqual({ active: "false" });
+  });
+
+  it("sends the promotion code shape of the pinned API version, or falls back when unpinned", async () => {
+    const pinned = (v: string) => createStripeAdapter({ apiKey: "k", apiVersion: v }).catalog!;
+    queue({ id: "promo_a", code: "A", coupon: "co_1", active: true });
+    await pinned("2025-03-31.basil").createPromotionCode!({ couponId: "co_1" });
+    expect(form(calls[0].body)).toEqual({ coupon: "co_1" });
+    queue({ id: "promo_b", code: "B", promotion: { type: "coupon", coupon: "co_1" }, active: true });
+    await pinned("2025-09-30.clover").createPromotionCode!({ couponId: "co_1" });
+    expect(form(calls[1].body)).toEqual({ "promotion[type]": "coupon", "promotion[coupon]": "co_1" });
+
+    queue({ error: { message: "Received unknown parameter: promotion" } }, 400);
+    queue({ id: "promo_c", code: "C", coupon: "co_1", active: true });
+    const promo = await adapter.catalog!.createPromotionCode!({ couponId: "co_1" });
+    expect(promo.couponId).toBe("co_1");
+    expect(form(calls[3].body)).toEqual({ coupon: "co_1" });
+  });
+
+  it("applies a promotion code at checkout", async () => {
+    queue({ id: "cs_9", url: "u" });
+    await adapter.createCheckout({ mode: "subscription", items: [{ priceId: "p" }], successUrl: "s", promotionCodeId: "promo_1" });
+    expect(form(calls[0].body)["discounts[0][promotion_code]"]).toBe("promo_1");
+  });
+});

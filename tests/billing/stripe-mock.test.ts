@@ -76,4 +76,23 @@ describe.skipIf(!baseUrl)("Stripe adapter against stripe-mock", () => {
     expect(portal.url).toBeTruthy();
     await stripe.reportUsage({ eventName: "events", customerId: "cus_123", quantity: 5, identifier: "u1", timestamp: new Date() });
   });
+
+  it("accepts refunds, payment and invoice listing, coupons and promotion codes", async () => {
+    await stripe.listPayments!("cus_123", { limit: 10 });
+    await stripe.listInvoices!("cus_123", { limit: 10 });
+    await stripe.refund!({ paymentId: "ch_123", amount: 100, reason: "requested_by_customer", metadata: { by: "admin" } });
+    await stripe.refund!({ paymentId: "pi_123" });
+    const coupon = await catalog.createCoupon!({ name: "Launch", percentOff: 20, duration: "repeating", durationInMonths: 3, maxRedemptions: 10, redeemBy: new Date(Date.now() + 86_400_000), productIds: ["prod_123"], metadata: { app: "stickers" } });
+    await catalog.createCoupon!({ amountOff: 500, currency: "usd", duration: "once" });
+    await catalog.listCoupons!({ metadata: { app: "stickers" } });
+    await catalog.deleteCoupon!(coupon.id);
+    // stripe-mock validates against Stripe's latest API, so create the code
+    // without a pinned version (the adapter then sends the current shape).
+    const latest = createStripeAdapter({ apiKey: "sk_test_123", baseUrl }).catalog!;
+    const promo = await latest.createPromotionCode!({ couponId: "co_123", code: "LAUNCH20", maxRedemptions: 5, expiresAt: new Date(Date.now() + 86_400_000), firstTimeOnly: true, minimumAmount: 1000, minimumAmountCurrency: "usd", metadata: { app: "stickers" } });
+    expect(promo.id).toBeTruthy();
+    await catalog.listPromotionCodes!({ active: true, couponId: "co_123", code: "LAUNCH20" });
+    await catalog.archivePromotionCode!(promo.id);
+    await stripe.createCheckout({ mode: "subscription", items: [{ priceId: "price_123" }], successUrl: "https://app.test/ok", promotionCodeId: "promo_123" });
+  });
 });

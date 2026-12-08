@@ -152,6 +152,24 @@ await billing.portal(customerId, returnUrl, { configurationId: id });
 
 `ConfigurePortalInput`: `products`, `allowSwitch` (default: true when `products` is non-empty), `allowQuantityUpdate` (default true), `prorationBehavior`, `allowCancel` (default true), `cancelMode` (`"at_period_end"` by default), `invoiceHistory` and `paymentMethodUpdate` (default true), `returnUrl`, `headline`, `privacyPolicyUrl`, `termsOfServiceUrl`, `metadata`. A configuration made through the API is never the account default, so pass its id.
 
+**Several apps on one account.** Tag products, prices, coupons and promotion codes with metadata (e.g. `{ app: "stickers" }`) and filter by it: `listProducts({ metadata: { app } })`, `listPrices(productId, { metadata })`, `listCoupons({ metadata })`, `listPromotionCodes({ metadata })`. Stripe's list endpoints can't filter by metadata, so the adapter lists everything and filters (that's fine for a catalog's size).
+
+**Discounts.** A coupon says what's taken off; promotion codes are what customers type at checkout (`allowPromotionCodes: true`) for it:
+
+```typescript
+const coupon = await billing.catalog.createCoupon!({
+  name: "Launch", percentOff: 20, duration: "repeating", durationInMonths: 3,
+  productIds: [product.id], metadata: { app: "stickers" },
+});
+const promo = await billing.catalog.createPromotionCode!({
+  couponId: coupon.id, code: "LAUNCH20", maxRedemptions: 100, firstTimeOnly: true,
+});
+await billing.catalog.archivePromotionCode!(promo.id); // stop accepting it
+await billing.catalog.deleteCoupon!(coupon.id);        // existing redemptions keep their discount
+```
+
+`createCoupon` takes exactly one of `percentOff` or `amountOff` + `currency`. To apply a code up front instead of letting customers type it, pass `promotionCodeId` to `checkout`/`checkoutPlan` (not together with `allowPromotionCodes`). Stripe `2025-09-30.clover` changed how a promotion code names its coupon; the adapter sends the shape of your pinned `apiVersion`, and tries both when none is pinned.
+
 **Webhook endpoint.** `catalog.createWebhookEndpoint({ url, events, apiVersion })` returns `{ id, secret }`. Stripe shows the secret only at creation: store it as your `webhookSecret`.
 
 ## Subscriptions & usage
@@ -164,6 +182,16 @@ await billing.reportUsage({ subscriptionItemId: "si_123", quantity: 42, action: 
 ```
 
 `BillingSubscription` is normalized: `{ id, customerId, status, priceId?, productId?, quantity?, currentPeriodStart?, currentPeriodEnd?, cancelAtPeriodEnd?, trialEndsAt?, metadata?, livemode?, provider }`, with `status ∈ active|trialing|past_due|canceled|paused|incomplete|expired|unpaid`. `livemode` is set where the provider reports it (Stripe), so one webhook route can refuse events from the wrong mode.
+
+**Payments, invoices and refunds** (Stripe), for an admin's user view:
+
+```typescript
+const { payments, nextCursor } = await billing.listPayments(customerId, { limit: 20 }); // newest first
+const { invoices } = await billing.listInvoices(customerId, { cursor });
+await billing.refund({ paymentId: payments[0].id, amount: 500, reason: "requested_by_customer" });
+```
+
+A payment is a Stripe charge (`ch_…`, with `amountRefunded`, `paymentIntentId`, `receiptUrl`); `refund` also takes a PaymentIntent id (`pi_…`), and refunds what's left when `amount` is omitted. On adapters without them, these reject with a `BillingError`.
 
 **Stripe Billing Meters.** Stripe removed usage records in `2025-03-31.basil`; report to a meter instead:
 

@@ -76,6 +76,9 @@ export interface CreateCheckoutInput {
   locale?: string;
   // Your own reference for the session (Stripe: `client_reference_id`).
   clientReferenceId?: string;
+  // Apply a promotion code up front (Stripe: `discounts[0][promotion_code]`).
+  // Can't be combined with allowPromotionCodes.
+  promotionCodeId?: string;
 }
 
 export interface PortalSessionOptions {
@@ -241,6 +244,64 @@ export interface CreateWebhookEndpointInput {
   metadata?: Record<string, unknown>;
 }
 
+export interface BillingCoupon {
+  id: string;
+  name?: string;
+  percentOff?: number;
+  // Minor units, with `currency`.
+  amountOff?: number;
+  currency?: string;
+  duration: "once" | "repeating" | "forever";
+  durationInMonths?: number;
+  maxRedemptions?: number;
+  timesRedeemed: number;
+  redeemBy?: Date;
+  // Still redeemable.
+  valid: boolean;
+  metadata?: Record<string, unknown>;
+}
+
+export interface CreateCouponInput {
+  name?: string;
+  // Exactly one of percentOff, or amountOff + currency.
+  percentOff?: number;
+  amountOff?: number;
+  currency?: string;
+  // Default "once".
+  duration?: "once" | "repeating" | "forever";
+  durationInMonths?: number;
+  maxRedemptions?: number;
+  redeemBy?: Date;
+  // Only these products are discounted.
+  productIds?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface BillingPromotionCode {
+  id: string;
+  // What customers type.
+  code: string;
+  couponId: string;
+  active: boolean;
+  maxRedemptions?: number;
+  timesRedeemed: number;
+  expiresAt?: Date;
+  metadata?: Record<string, unknown>;
+}
+
+export interface CreatePromotionCodeInput {
+  couponId: string;
+  // Generated when omitted.
+  code?: string;
+  maxRedemptions?: number;
+  expiresAt?: Date;
+  firstTimeOnly?: boolean;
+  // Minimum order, in minor units of `minimumAmountCurrency`.
+  minimumAmount?: number;
+  minimumAmountCurrency?: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface CatalogListOptions {
   active?: boolean;
   metadata?: Record<string, string>;
@@ -261,6 +322,15 @@ export interface BillingCatalog {
   listPrices?(productId: string, options?: CatalogListOptions): Promise<BillingPrice[]>;
   // Hosted portal configuration (plan switching, cancellation, …).
   configurePortal?(input: ConfigurePortalInput): Promise<{ id: string }>;
+  // Discounts: a coupon says what is taken off; promotion codes are the codes
+  // customers type at checkout (allowPromotionCodes) for a coupon.
+  createCoupon?(input: CreateCouponInput): Promise<BillingCoupon>;
+  // Existing redemptions keep their discount.
+  deleteCoupon?(id: string): Promise<void>;
+  listCoupons?(options?: { metadata?: Record<string, string> }): Promise<BillingCoupon[]>;
+  createPromotionCode?(input: CreatePromotionCodeInput): Promise<BillingPromotionCode>;
+  archivePromotionCode?(id: string): Promise<void>;
+  listPromotionCodes?(options?: CatalogListOptions & { couponId?: string; code?: string }): Promise<BillingPromotionCode[]>;
   // Create a webhook endpoint; returns its signing secret (shown only once).
   createWebhookEndpoint?(input: CreateWebhookEndpointInput): Promise<{ id: string; secret: string }>;
 }

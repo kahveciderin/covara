@@ -16,6 +16,10 @@ import {
   PageOptions,
   RefundInput,
   CatalogListOptions,
+  BillingCoupon,
+  BillingPromotionCode,
+  CreateCouponInput,
+  CreatePromotionCodeInput,
   UpdateProductInput,
   BillingCustomer,
   BillingError,
@@ -226,6 +230,66 @@ const matchesMetadata = (
   wanted: Record<string, string> | undefined
 ): boolean => !wanted || Object.entries(wanted).every(([k, v]) => metadata?.[k] === v);
 
+interface StripeCoupon {
+  id: string;
+  name?: string | null;
+  percent_off?: number | null;
+  amount_off?: number | null;
+  currency?: string | null;
+  duration: "once" | "repeating" | "forever";
+  duration_in_months?: number | null;
+  max_redemptions?: number | null;
+  times_redeemed?: number;
+  redeem_by?: number | null;
+  valid?: boolean;
+  metadata?: Record<string, string>;
+}
+
+interface StripePromotionCode {
+  id: string;
+  code: string;
+  // Up to 2025-08-27: the coupon. From 2025-09-30.clover: `promotion.coupon`.
+  coupon?: string | StripeCoupon | null;
+  promotion?: { type?: string; coupon?: string | StripeCoupon | null } | null;
+  active: boolean;
+  max_redemptions?: number | null;
+  times_redeemed?: number;
+  expires_at?: number | null;
+  metadata?: Record<string, string>;
+}
+
+const mapCoupon = (coupon: StripeCoupon): BillingCoupon => {
+  const out: BillingCoupon = {
+    id: coupon.id,
+    duration: coupon.duration,
+    timesRedeemed: coupon.times_redeemed ?? 0,
+    valid: coupon.valid ?? true,
+  };
+  if (coupon.name) out.name = coupon.name;
+  if (coupon.percent_off != null) out.percentOff = coupon.percent_off;
+  if (coupon.amount_off != null) out.amountOff = coupon.amount_off;
+  if (coupon.currency) out.currency = coupon.currency;
+  if (coupon.duration_in_months != null) out.durationInMonths = coupon.duration_in_months;
+  if (coupon.max_redemptions != null) out.maxRedemptions = coupon.max_redemptions;
+  if (coupon.redeem_by != null) out.redeemBy = new Date(coupon.redeem_by * 1000);
+  if (coupon.metadata) out.metadata = coupon.metadata;
+  return out;
+};
+
+const mapPromotionCode = (promo: StripePromotionCode): BillingPromotionCode => {
+  const out: BillingPromotionCode = {
+    id: promo.id,
+    code: promo.code,
+    couponId: idOf(promo.coupon ?? promo.promotion?.coupon) ?? "",
+    active: promo.active,
+    timesRedeemed: promo.times_redeemed ?? 0,
+  };
+  if (promo.max_redemptions != null) out.maxRedemptions = promo.max_redemptions;
+  if (promo.expires_at != null) out.expiresAt = new Date(promo.expires_at * 1000);
+  if (promo.metadata) out.metadata = promo.metadata;
+  return out;
+};
+
 const mapCharge = (charge: StripeCharge): BillingPayment => {
   const status = charge.status === "succeeded" || charge.status === "failed" ? charge.status : "pending";
   const out: BillingPayment = {
@@ -379,6 +443,12 @@ export class StripeBillingAdapter implements BillingAdapter {
       listPrices: (productId, options) => this.listPrices(productId, options),
       configurePortal: (input) => this.configurePortal(input),
       createWebhookEndpoint: (input) => this.createWebhookEndpoint(input),
+      createCoupon: (input) => this.createCoupon(input),
+      deleteCoupon: (id) => this.deleteCoupon(id),
+      listCoupons: (options) => this.listCoupons(options),
+      createPromotionCode: (input) => this.createPromotionCode(input),
+      archivePromotionCode: (id) => this.archivePromotionCode(id),
+      listPromotionCodes: (options) => this.listPromotionCodes(options),
     };
   }
 
@@ -464,6 +534,7 @@ export class StripeBillingAdapter implements BillingAdapter {
     if (input.allowPromotionCodes !== undefined) body.allow_promotion_codes = input.allowPromotionCodes;
     if (input.locale) body.locale = input.locale;
     if (input.clientReferenceId) body.client_reference_id = input.clientReferenceId;
+    if (input.promotionCodeId) body.discounts = [{ promotion_code: input.promotionCodeId }];
     const session = (await this.request<{ id: string; url: string }>(
       "POST",
       "/checkout/sessions",
@@ -649,6 +720,95 @@ export class StripeBillingAdapter implements BillingAdapter {
       currency: refund.currency,
       status: refund.status,
     };
+  }
+
+  // ---- Coupons and promotion codes ----
+
+  private async createCoupon(input: CreateCouponInput): Promise<BillingCoupon> {
+    const hasPercent = input.percentOff !== undefined;
+    const hasAmount = input.amountOff !== undefined;
+    if (hasPercent === hasAmount) {
+      throw new BillingError("createCoupon needs exactly one of percentOff or amountOff", "stripe");
+    }
+    if (hasAmount && !input.currency) {
+      throw new BillingError("createCoupon: amountOff needs a currency", "stripe");
+    }
+    const body: FormObject = { duration: input.duration ?? "once" };
+    if (input.name) body.name = input.name;
+    if (hasPercent) body.percent_off = input.percentOff;
+    if (hasAmount) {
+      body.amount_off = input.amountOff;
+      body.currency = input.currency!.toLowerCase();
+    }
+    if (input.durationInMonths !== undefined) body.duration_in_months = input.durationInMonths;
+    if (input.maxRedemptions !== undefined) body.max_redemptions = input.maxRedemptions;
+    if (input.redeemBy) body.redeem_by = Math.floor(input.redeemBy.getTime() / 1000);
+    if (input.productIds?.length) body.applies_to = { products: input.productIds };
+    const metadata = metadataToForm(input.metadata);
+    if (metadata) body.metadata = metadata;
+    return mapCoupon((await this.request<StripeCoupon>("POST", "/coupons", body))!);
+  }
+
+  private async deleteCoupon(id: string): Promise<void> {
+    await this.request("DELETE", `/coupons/${encodeURIComponent(id)}`);
+  }
+
+  private async listCoupons(options?: { metadata?: Record<string, string> }): Promise<BillingCoupon[]> {
+    return (await this.listAll<StripeCoupon>("/coupons"))
+      .filter((c) => matchesMetadata(c.metadata, options?.metadata))
+      .map(mapCoupon);
+  }
+
+  private async createPromotionCode(input: CreatePromotionCodeInput): Promise<BillingPromotionCode> {
+    const body: FormObject = {};
+    if (input.code) body.code = input.code;
+    if (input.maxRedemptions !== undefined) body.max_redemptions = input.maxRedemptions;
+    if (input.expiresAt) body.expires_at = Math.floor(input.expiresAt.getTime() / 1000);
+    const restrictions: FormObject = {};
+    if (input.firstTimeOnly) restrictions.first_time_transaction = true;
+    if (input.minimumAmount !== undefined) {
+      restrictions.minimum_amount = input.minimumAmount;
+      if (input.minimumAmountCurrency) restrictions.minimum_amount_currency = input.minimumAmountCurrency.toLowerCase();
+    }
+    if (Object.keys(restrictions).length > 0) body.restrictions = restrictions;
+    const metadata = metadataToForm(input.metadata);
+    if (metadata) body.metadata = metadata;
+    // 2025-09-30.clover moved `coupon` to `promotion[type]=coupon` +
+    // `promotion[coupon]`. Pinned: send the shape of that version. Unpinned
+    // (account default): try the new shape, then the old one if Stripe
+    // rejects the parameter.
+    const modern = { ...body, promotion: { type: "coupon", coupon: input.couponId } };
+    const legacy = { ...body, coupon: input.couponId };
+    const create = (form: FormObject) => this.request<StripePromotionCode>("POST", "/promotion_codes", form);
+    if (this.apiVersion) {
+      const usesPromotion = this.apiVersion.slice(0, 10) >= "2025-09-30";
+      return mapPromotionCode((await create(usesPromotion ? modern : legacy))!);
+    }
+    try {
+      return mapPromotionCode((await create(modern))!);
+    } catch (err) {
+      if (err instanceof BillingError && err.status === 400 && /promotion|coupon/i.test(err.message)) {
+        return mapPromotionCode((await create(legacy))!);
+      }
+      throw err;
+    }
+  }
+
+  private async archivePromotionCode(id: string): Promise<void> {
+    await this.request("POST", `/promotion_codes/${encodeURIComponent(id)}`, { active: false });
+  }
+
+  private async listPromotionCodes(
+    options?: CatalogListOptions & { couponId?: string; code?: string }
+  ): Promise<BillingPromotionCode[]> {
+    const params: string[] = [];
+    if (options?.active !== undefined) params.push(`active=${options.active}`);
+    if (options?.couponId) params.push(`coupon=${encodeURIComponent(options.couponId)}`);
+    if (options?.code) params.push(`code=${encodeURIComponent(options.code)}`);
+    const path = `/promotion_codes${params.length ? `?${params.join("&")}` : ""}`;
+    return (await this.listAll<StripePromotionCode>(path))
+      .filter((p) => matchesMetadata(p.metadata, options?.metadata))
+      .map(mapPromotionCode);
   }
 
   // ---- Catalog ----
