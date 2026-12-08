@@ -671,3 +671,33 @@ describe("Stripe coupons and promotion codes", () => {
     expect(form(calls[0].body)["discounts[0][promotion_code]"]).toBe("promo_1");
   });
 });
+
+describe("Stripe default metadata and account check", () => {
+  it("stamps the adapter's metadata on what it creates, per-call metadata winning", async () => {
+    const shared = createStripeAdapter({ apiKey: "sk_test_1", metadata: { platform: "gsbs", app: "default" } });
+    queue({ id: "prod_1", name: "P", active: true });
+    await shared.catalog!.createProduct({ name: "P", metadata: { app: "stickers" } });
+    expect(form(calls[0].body)).toEqual({ name: "P", "metadata[platform]": "gsbs", "metadata[app]": "stickers" });
+
+    queue({ id: "cs_1", url: "u" });
+    await shared.createCheckout({ mode: "subscription", items: [{ priceId: "p" }], successUrl: "s" });
+    const body = form(calls[1].body);
+    expect(body["metadata[platform]"]).toBe("gsbs");
+    expect(body["subscription_data[metadata][platform]"]).toBe("gsbs");
+
+    queue({ id: "cus_1" });
+    await shared.createCustomer({ email: "a@test.invalid" });
+    expect(form(calls[2].body)["metadata[platform]"]).toBe("gsbs");
+  });
+
+  it("reads the account behind the key, with livemode from the key", async () => {
+    queue({ id: "acct_1", email: "o@test.invalid", country: "TR", default_currency: "usd", charges_enabled: true, payouts_enabled: false, details_submitted: true, business_profile: { name: "Acme" } });
+    const info = await adapter.getAccount!();
+    expect(info).toEqual({ id: "acct_1", livemode: false, name: "Acme", email: "o@test.invalid", country: "TR", defaultCurrency: "usd", chargesEnabled: true, payoutsEnabled: false, detailsSubmitted: true });
+    expect(calls[0]).toMatchObject({ method: "GET", url: "https://api.stripe.com/v1/account" });
+    queue({ id: "acct_2" });
+    expect((await createStripeAdapter({ apiKey: "rk_live_x" }).getAccount!()).livemode).toBe(true);
+    queue({ error: { message: "Invalid API Key provided" } }, 401);
+    await expect(adapter.getAccount!()).rejects.toMatchObject({ status: 401 });
+  });
+});

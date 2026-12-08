@@ -33,6 +33,33 @@ What `items[].priceId` means per provider, and the verified webhook header:
 | Paddle | Price id (`pri_…`) | `paddle-signature` (`ts:payload`) |
 | Polar | Product/price id | Standard Webhooks (`webhook-signature`) |
 
+### Keys from your database
+
+When an admin pastes the keys into a settings page (stored encrypted, with a test/live switch), build the adapter and `billing` per request: both are plain objects with no I/O at construction, and stores (subscriptions, dedupe, credits) are passed in, so nothing is lost between requests.
+
+```typescript
+const billingFor = async (mode: "test" | "live") => {
+  const keys = await loadStripeKeys(db, mode); // your decrypt
+  return createBilling({
+    adapter: createStripeAdapter({
+      apiKey: keys.secretKey,
+      apiVersion: STRIPE_RECOMMENDED_API_VERSION,
+      metadata: { platform: "gsbs" }, // stamped on everything it creates
+    }),
+    webhookSecret: keys.webhookSecret,
+    plans: () => loadPlans(db, mode),
+    subscriptions: createDrizzleSubscriptionStore({ db }),
+    dedupe: createDrizzleEventDedupeStore({ db }),
+  });
+};
+
+app.post("/api/billing/webhook/:mode", async (c) =>
+  (await billingFor(c.req.param("mode") as "test" | "live")).webhookHandler()(c)
+);
+```
+
+Give each mode its own webhook URL, so the signature is checked with that mode's secret. `catalog.createWebhookEndpoint({ url, events })` returns the signing secret to store. For a settings page's connection check, `adapter.getAccount?.()` returns the account (`id`, `name`, `country`, `chargesEnabled`, …, and `livemode` from the key) and rejects with a 401 `BillingError` for a wrong key. `metadata` on the Stripe adapter is merged into every object it creates, so several products can share one Stripe account and still tell their objects apart (per-call metadata wins on the same key).
+
 ### Stripe API versions
 
 Pin the Stripe API version on the adapter and on the webhook endpoint, so a new account's default version can't change response shapes under you:

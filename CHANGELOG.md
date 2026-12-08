@@ -24,6 +24,9 @@ Every release of the `covara` package. **Security** marks fixes for vulnerabilit
 - Catalog coupons and promotion codes: `createCoupon`, `deleteCoupon`, `listCoupons`, `createPromotionCode`, `archivePromotionCode`, `listPromotionCodes`. The adapter sends the promotion-code shape of your pinned API version (2025-09-30.clover changed it), and tries both when unpinned.
 - `listProducts` / `listPrices` / `listCoupons` / `listPromotionCodes` filter by `metadata` (e.g. `{ app }`).
 - Checkout `promotionCodeId` applies a code up front.
+- `createStripeAdapter({ metadata })` stamps default metadata (e.g. `{ platform }`) on everything the adapter creates. Per-call metadata wins.
+- `BillingAdapter.getAccount?()` (Stripe: `GET /v1/account`) is a connection check: it returns the account, plus `livemode` from the key.
+- Docs: build `billing` per request from keys stored in your database.
 
 **Fixed**
 - `cookieSession` logout didn't clear a cookie set with `cookieOptions.domain` (e.g. one login shared across subdomains). The session was deleted server-side, but the cookie stayed. It's now cleared with the same path and domain. The same fix applies to the auth-adapter bridge's logout.

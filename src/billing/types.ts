@@ -392,8 +392,24 @@ export interface PageOptions {
   limit?: number;
 }
 
+// The provider account the key belongs to: a "connection status" check.
+export interface BillingAccountInfo {
+  id: string;
+  // Live or test key.
+  livemode: boolean;
+  name?: string;
+  email?: string;
+  country?: string;
+  defaultCurrency?: string;
+  chargesEnabled?: boolean;
+  payoutsEnabled?: boolean;
+}
+
 export interface BillingAdapter {
   readonly provider: BillingProviderName;
+
+  // The account the credentials belong to; rejects when they're wrong.
+  getAccount?(): Promise<BillingAccountInfo>;
 
   // Product/price management, where the adapter supports it.
   readonly catalog?: BillingCatalog;

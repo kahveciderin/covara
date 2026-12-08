@@ -15,6 +15,7 @@ import {
   BillingRefund,
   PageOptions,
   RefundInput,
+  BillingAccountInfo,
   CatalogListOptions,
   BillingCoupon,
   BillingPromotionCode,
@@ -46,6 +47,17 @@ export interface StripeAdapterConfig {
   // API base, e.g. "http://localhost:12111/v1" for stripe-mock. Default
   // "https://api.stripe.com/v1".
   baseUrl?: string;
+  // Merged into the metadata of everything the adapter creates or updates
+  // (customers, checkouts and their subscriptions, products, prices, coupons,
+  // promotion codes, refunds, portal configurations, webhook endpoints), e.g.
+  // { platform: "gsbs" } when several products share one Stripe account.
+  // Per-call metadata wins on the same key.
+  metadata?: Record<string, string>;
+}
+
+export interface StripeAccountInfo extends BillingAccountInfo {
+  // Stripe extras.
+  detailsSubmitted?: boolean;
 }
 
 // The Stripe API versions the adapter's parsing is tested against. Responses
@@ -429,8 +441,10 @@ export class StripeBillingAdapter implements BillingAdapter {
   private apiKey: string;
   private apiVersion?: string;
   private baseUrl: string;
+  private defaultMetadata?: Record<string, string>;
 
   constructor(config: StripeAdapterConfig) {
+    this.defaultMetadata = config.metadata;
     this.apiKey = config.apiKey;
     this.apiVersion = config.apiVersion;
     this.baseUrl = (config.baseUrl ?? STRIPE_API_BASE).replace(/\/$/, "");
@@ -450,6 +464,40 @@ export class StripeBillingAdapter implements BillingAdapter {
       archivePromotionCode: (id) => this.archivePromotionCode(id),
       listPromotionCodes: (options) => this.listPromotionCodes(options),
     };
+  }
+
+  private meta(metadata?: Record<string, unknown>): FormObject | undefined {
+    if (!this.defaultMetadata) return metadataToForm(metadata);
+    return metadataToForm({ ...this.defaultMetadata, ...metadata });
+  }
+
+  // A connection check for a settings page: fails with a BillingError (401)
+  // when the key is wrong or revoked.
+  async getAccount(): Promise<StripeAccountInfo> {
+    const account = (await this.request<{
+      id: string;
+      email?: string | null;
+      country?: string | null;
+      default_currency?: string | null;
+      charges_enabled?: boolean;
+      payouts_enabled?: boolean;
+      details_submitted?: boolean;
+      business_profile?: { name?: string | null } | null;
+      settings?: { dashboard?: { display_name?: string | null } | null } | null;
+    }>("GET", "/account"))!;
+    const out: StripeAccountInfo = {
+      id: account.id,
+      livemode: /^(sk|rk)_live_/.test(this.apiKey),
+    };
+    const name = account.business_profile?.name ?? account.settings?.dashboard?.display_name;
+    if (name) out.name = name;
+    if (account.email) out.email = account.email;
+    if (account.country) out.country = account.country;
+    if (account.default_currency) out.defaultCurrency = account.default_currency;
+    if (account.charges_enabled !== undefined) out.chargesEnabled = account.charges_enabled;
+    if (account.payouts_enabled !== undefined) out.payoutsEnabled = account.payouts_enabled;
+    if (account.details_submitted !== undefined) out.detailsSubmitted = account.details_submitted;
+    return out;
   }
 
   private async request<T>(
@@ -489,7 +537,7 @@ export class StripeBillingAdapter implements BillingAdapter {
   async createCustomer(input: CreateCustomerInput): Promise<BillingCustomer> {
     const body: FormObject = { email: input.email };
     if (input.name) body.name = input.name;
-    const metadata = metadataToForm(input.metadata);
+    const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
     const customer = (await this.request<StripeCustomer>("POST", "/customers", body))!;
     return mapCustomer(customer);
@@ -518,7 +566,7 @@ export class StripeBillingAdapter implements BillingAdapter {
     if (input.cancelUrl) body.cancel_url = input.cancelUrl;
     if (input.customerId) body.customer = input.customerId;
     else if (input.customerEmail) body.customer_email = input.customerEmail;
-    const metadata = metadataToForm(input.metadata);
+    const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
     if (input.mode === "subscription") {
       // Session metadata stays on the session; copy it to the subscription so
@@ -704,7 +752,7 @@ export class StripeBillingAdapter implements BillingAdapter {
       : { charge: input.paymentId };
     if (input.amount !== undefined) body.amount = input.amount;
     if (input.reason) body.reason = input.reason;
-    const metadata = metadataToForm(input.metadata);
+    const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
     const refund = (await this.request<{
       id: string;
@@ -744,7 +792,7 @@ export class StripeBillingAdapter implements BillingAdapter {
     if (input.maxRedemptions !== undefined) body.max_redemptions = input.maxRedemptions;
     if (input.redeemBy) body.redeem_by = Math.floor(input.redeemBy.getTime() / 1000);
     if (input.productIds?.length) body.applies_to = { products: input.productIds };
-    const metadata = metadataToForm(input.metadata);
+    const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
     return mapCoupon((await this.request<StripeCoupon>("POST", "/coupons", body))!);
   }
@@ -771,7 +819,7 @@ export class StripeBillingAdapter implements BillingAdapter {
       if (input.minimumAmountCurrency) restrictions.minimum_amount_currency = input.minimumAmountCurrency.toLowerCase();
     }
     if (Object.keys(restrictions).length > 0) body.restrictions = restrictions;
-    const metadata = metadataToForm(input.metadata);
+    const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
     // 2025-09-30.clover moved `coupon` to `promotion[type]=coupon` +
     // `promotion[coupon]`. Pinned: send the shape of that version. Unpinned
@@ -816,7 +864,7 @@ export class StripeBillingAdapter implements BillingAdapter {
   private async createProduct(input: CreateProductInput): Promise<BillingProduct> {
     const body: FormObject = { name: input.name };
     if (input.description !== undefined) body.description = input.description;
-    const metadata = metadataToForm(input.metadata);
+    const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
     return mapProduct((await this.request<StripeProduct>("POST", "/products", body))!);
   }
@@ -826,7 +874,7 @@ export class StripeBillingAdapter implements BillingAdapter {
     if (input.name !== undefined) body.name = input.name;
     if (input.description !== undefined) body.description = input.description;
     if (input.active !== undefined) body.active = input.active;
-    const metadata = metadataToForm(input.metadata);
+    const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
     return mapProduct(
       (await this.request<StripeProduct>("POST", `/products/${encodeURIComponent(id)}`, body))!
@@ -870,7 +918,7 @@ export class StripeBillingAdapter implements BillingAdapter {
     if (input.lookupKey) body.lookup_key = input.lookupKey;
     if (input.transferLookupKey) body.transfer_lookup_key = true;
     if (input.nickname) body.nickname = input.nickname;
-    const metadata = metadataToForm(input.metadata);
+    const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
     return mapPrice((await this.request<StripePrice>("POST", "/prices", body))!);
   }
@@ -914,7 +962,7 @@ export class StripeBillingAdapter implements BillingAdapter {
     if (input.termsOfServiceUrl !== undefined) profile.terms_of_service_url = input.termsOfServiceUrl;
     if (Object.keys(profile).length > 0) body.business_profile = profile;
     if (input.returnUrl) body.default_return_url = input.returnUrl;
-    const metadata = metadataToForm(input.metadata);
+    const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
     const path = input.id
       ? `/billing_portal/configurations/${encodeURIComponent(input.id)}`
@@ -929,7 +977,7 @@ export class StripeBillingAdapter implements BillingAdapter {
     const body: FormObject = { url: input.url, enabled_events: input.events };
     if (input.apiVersion) body.api_version = input.apiVersion;
     if (input.description) body.description = input.description;
-    const metadata = metadataToForm(input.metadata);
+    const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
     const endpoint = (await this.request<{ id: string; secret: string }>(
       "POST",
