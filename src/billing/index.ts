@@ -13,6 +13,11 @@ import {
   PortalSession,
   PortalSessionOptions,
   ReportUsageInput,
+  BillingInvoice,
+  BillingPayment,
+  BillingRefund,
+  PageOptions,
+  RefundInput,
 } from "./types";
 import { createKVEventDedupeStore, type BillingEventDedupeStore } from "./event-dedupe";
 import { createCreditsLedger, CreditsLedger } from "./credits";
@@ -118,6 +123,10 @@ export interface Billing {
   cancelSubscription(id: string, options?: { atPeriodEnd?: boolean }): Promise<BillingSubscription>;
   reportUsage(input: ReportUsageInput): Promise<void>;
   portal(customerId: string, returnUrl: string, options?: PortalSessionOptions): Promise<PortalSession>;
+  // A customer's payments/invoices and refunds. Reject when the adapter lacks them.
+  listPayments(customerId: string, options?: PageOptions): Promise<{ payments: BillingPayment[]; nextCursor?: string }>;
+  listInvoices(customerId: string, options?: PageOptions): Promise<{ invoices: BillingInvoice[]; nextCursor?: string }>;
+  refund(input: RefundInput): Promise<BillingRefund>;
   handleWebhook(payload: string, headers: Record<string, string>): Promise<BillingEvent | null>;
   webhookHandler(): (c: Context) => Promise<Response>;
   reconcile(input: { customerId: string } & ReconcileOptions): Promise<BillingReconcileReport>;
@@ -357,6 +366,18 @@ export const createBilling = (config: BillingConfig): Billing => {
       return options
         ? adapter.createPortalSession(customerId, returnUrl, options)
         : adapter.createPortalSession(customerId, returnUrl);
+    },
+    listPayments: async (customerId, options) => {
+      if (!adapter.listPayments) throw new BillingError(`${adapter.provider} adapter can't list payments`, adapter.provider);
+      return adapter.listPayments(customerId, options);
+    },
+    listInvoices: async (customerId, options) => {
+      if (!adapter.listInvoices) throw new BillingError(`${adapter.provider} adapter can't list invoices`, adapter.provider);
+      return adapter.listInvoices(customerId, options);
+    },
+    refund: async (input) => {
+      if (!adapter.refund) throw new BillingError(`${adapter.provider} adapter can't refund`, adapter.provider);
+      return adapter.refund(input);
     },
     handleWebhook,
     webhookHandler() {

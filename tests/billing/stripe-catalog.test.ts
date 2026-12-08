@@ -524,3 +524,60 @@ describe("Durable webhook dedupe without a KV (G5)", () => {
     expect(sqlite.prepare("SELECT event_id FROM app_billing_events").all()).toEqual([{ event_id: "evt_x" }]);
   });
 });
+
+describe("Stripe payments, invoices and refunds", () => {
+  it("lists a customer's charges and invoices one page at a time", async () => {
+    queue({
+      data: [
+        { id: "ch_1", customer: "cus_1", amount: 1900, amount_refunded: 500, currency: "usd", status: "succeeded", refunded: false, created: 1_700_000_000, payment_intent: "pi_1", receipt_url: "https://r", livemode: false },
+      ],
+      has_more: true,
+    });
+    const page = await adapter.listPayments!("cus_1", { limit: 1 });
+    expect(page.nextCursor).toBe("ch_1");
+    expect(page.payments[0]).toMatchObject({ id: "ch_1", customerId: "cus_1", amount: 1900, amountRefunded: 500, status: "succeeded", paymentIntentId: "pi_1", receiptUrl: "https://r" });
+    expect(page.payments[0].createdAt).toEqual(new Date(1_700_000_000_000));
+    expect(calls[0].url).toBe("https://api.stripe.com/v1/charges?customer=cus_1&limit=1");
+
+    queue({
+      data: [
+        { id: "in_1", customer: "cus_1", number: "A-1", status: "paid", amount_due: 1900, amount_paid: 1900, currency: "usd", created: 1_700_000_000, parent: { subscription_details: { subscription: "sub_1" } }, hosted_invoice_url: "https://h", invoice_pdf: "https://p" },
+      ],
+      has_more: false,
+    });
+    const invoices = await adapter.listInvoices!("cus_1", { cursor: "in_0" });
+    expect(invoices.nextCursor).toBeUndefined();
+    expect(invoices.invoices[0]).toMatchObject({ id: "in_1", number: "A-1", status: "paid", amountPaid: 1900, subscriptionId: "sub_1", hostedUrl: "https://h", pdfUrl: "https://p" });
+    expect(calls[1].url).toBe("https://api.stripe.com/v1/invoices?customer=cus_1&limit=100&starting_after=in_0");
+  });
+
+  it("refunds a charge or a payment intent, fully or partly", async () => {
+    queue({ id: "re_1", charge: "ch_1", amount: 500, currency: "usd", status: "succeeded" });
+    const refund = await adapter.refund!({ paymentId: "ch_1", amount: 500, reason: "requested_by_customer", metadata: { by: "admin" } });
+    expect(refund).toEqual({ id: "re_1", paymentId: "ch_1", amount: 500, currency: "usd", status: "succeeded" });
+    expect(form(calls[0].body)).toEqual({ charge: "ch_1", amount: "500", reason: "requested_by_customer", "metadata[by]": "admin" });
+
+    queue({ id: "re_2", charge: "ch_2", amount: 1900, currency: "usd", status: "pending" });
+    await adapter.refund!({ paymentId: "pi_2" });
+    expect(form(calls[1].body)).toEqual({ payment_intent: "pi_2" });
+  });
+
+  it("filters products and prices by app metadata", async () => {
+    queue({ data: [{ id: "prod_a", name: "A", active: true, metadata: { app: "stickers" } }, { id: "prod_b", name: "B", active: true, metadata: { app: "menus" } }, { id: "prod_c", name: "C", active: true }], has_more: false });
+    const products = await adapter.catalog!.listProducts!({ metadata: { app: "stickers" } });
+    expect(products.map((p) => p.id)).toEqual(["prod_a"]);
+    queue({ data: [{ id: "price_a", product: "prod_a", active: true, currency: "usd", unit_amount: 1, metadata: { app: "stickers", tier: "pro" } }, { id: "price_b", product: "prod_a", active: true, currency: "usd", unit_amount: 2, metadata: { app: "stickers" } }], has_more: false });
+    const prices = await adapter.catalog!.listPrices!("prod_a", { metadata: { app: "stickers", tier: "pro" } });
+    expect(prices.map((p) => p.id)).toEqual(["price_a"]);
+  });
+
+  it("the facade passes through and rejects clearly without support", async () => {
+    queue({ id: "re_3", charge: "ch_3", amount: 1, currency: "usd", status: "succeeded" });
+    const billing = createBilling({ adapter, subscriptions: false });
+    expect((await billing.refund({ paymentId: "ch_3" })).id).toBe("re_3");
+    const polar = createBilling({ adapter: stubAdapter(), subscriptions: false });
+    await expect(polar.refund({ paymentId: "x" })).rejects.toThrow(/can't refund/);
+    await expect(polar.listPayments("c")).rejects.toThrow(/can't list payments/);
+    await expect(polar.listInvoices("c")).rejects.toThrow(/can't list invoices/);
+  });
+});

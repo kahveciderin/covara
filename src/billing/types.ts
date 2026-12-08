@@ -241,21 +241,85 @@ export interface CreateWebhookEndpointInput {
   metadata?: Record<string, unknown>;
 }
 
+export interface CatalogListOptions {
+  active?: boolean;
+  metadata?: Record<string, string>;
+}
+
 // Optional product/price management, so prices can be created and edited from
 // an in-app admin instead of the provider dashboard. Prices are immutable at
 // every provider: change one by creating a new price and archiving the old.
 export interface BillingCatalog {
   createProduct(input: CreateProductInput): Promise<BillingProduct>;
   updateProduct(id: string, input: UpdateProductInput): Promise<BillingProduct>;
-  listProducts?(options?: { active?: boolean }): Promise<BillingProduct[]>;
+  // `metadata` keeps only objects whose metadata has every given key/value
+  // (e.g. { app: "stickers" } when one account sells several apps).
+  listProducts?(options?: CatalogListOptions): Promise<BillingProduct[]>;
   createPrice(input: CreatePriceInput): Promise<BillingPrice>;
   // Deactivate a price: existing subscriptions keep it, new checkouts can't use it.
   archivePrice(id: string): Promise<void>;
-  listPrices?(productId: string, options?: { active?: boolean }): Promise<BillingPrice[]>;
+  listPrices?(productId: string, options?: CatalogListOptions): Promise<BillingPrice[]>;
   // Hosted portal configuration (plan switching, cancellation, …).
   configurePortal?(input: ConfigurePortalInput): Promise<{ id: string }>;
   // Create a webhook endpoint; returns its signing secret (shown only once).
   createWebhookEndpoint?(input: CreateWebhookEndpointInput): Promise<{ id: string; secret: string }>;
+}
+
+// A charge on the customer (Stripe: a Charge).
+export interface BillingPayment {
+  id: string;
+  customerId?: string;
+  // Minor units.
+  amount: number;
+  amountRefunded: number;
+  currency: string;
+  status: "succeeded" | "pending" | "failed";
+  refunded: boolean;
+  createdAt: Date;
+  description?: string;
+  // Stripe: the PaymentIntent the charge belongs to.
+  paymentIntentId?: string;
+  receiptUrl?: string;
+  metadata?: Record<string, unknown>;
+  livemode?: boolean;
+}
+
+export interface BillingInvoice {
+  id: string;
+  customerId?: string;
+  number?: string;
+  status?: string;
+  // Minor units.
+  amountDue: number;
+  amountPaid: number;
+  currency: string;
+  createdAt: Date;
+  subscriptionId?: string;
+  hostedUrl?: string;
+  pdfUrl?: string;
+  livemode?: boolean;
+}
+
+export interface BillingRefund {
+  id: string;
+  paymentId?: string;
+  amount: number;
+  currency: string;
+  status: string;
+}
+
+export interface RefundInput {
+  // A payment id from listPayments (Stripe: `ch_…`), or a Stripe PaymentIntent (`pi_…`).
+  paymentId: string;
+  // Minor units; omit to refund what's left of the payment.
+  amount?: number;
+  reason?: "duplicate" | "fraudulent" | "requested_by_customer";
+  metadata?: Record<string, unknown>;
+}
+
+export interface PageOptions {
+  cursor?: string;
+  limit?: number;
 }
 
 export interface BillingAdapter {
@@ -285,6 +349,12 @@ export interface BillingAdapter {
 
   // Usage-based billing; adapters that don't support it throw a clear error.
   reportUsage(input: ReportUsageInput): Promise<void>;
+
+  // A customer's payments and invoices, newest first, one page at a time.
+  listPayments?(customerId: string, options?: PageOptions): Promise<{ payments: BillingPayment[]; nextCursor?: string }>;
+  listInvoices?(customerId: string, options?: PageOptions): Promise<{ invoices: BillingInvoice[]; nextCursor?: string }>;
+  // Refund a payment fully or partly.
+  refund?(input: RefundInput): Promise<BillingRefund>;
 
   // Hosted billing portal (where the provider offers one).
   createPortalSession?(

@@ -10,6 +10,12 @@ import {
   CreateProductInput,
   CreateWebhookEndpointInput,
   PortalSessionOptions,
+  BillingInvoice,
+  BillingPayment,
+  BillingRefund,
+  PageOptions,
+  RefundInput,
+  CatalogListOptions,
   UpdateProductInput,
   BillingCustomer,
   BillingError,
@@ -178,8 +184,87 @@ interface StripeCheckoutSessionObject {
   livemode?: boolean;
 }
 
+interface StripeCharge {
+  id: string;
+  customer?: string | { id?: string } | null;
+  amount: number;
+  amount_refunded?: number;
+  currency: string;
+  status: string;
+  refunded?: boolean;
+  created: number;
+  description?: string | null;
+  payment_intent?: string | { id?: string } | null;
+  receipt_url?: string | null;
+  metadata?: Record<string, string>;
+  livemode?: boolean;
+}
+
+interface StripeInvoiceListItem {
+  id: string;
+  customer?: string | { id?: string } | null;
+  number?: string | null;
+  status?: string | null;
+  amount_due?: number;
+  amount_paid?: number;
+  currency: string;
+  created: number;
+  subscription?: string | { id?: string } | null;
+  parent?: { subscription_details?: { subscription?: string | { id?: string } | null } | null } | null;
+  hosted_invoice_url?: string | null;
+  invoice_pdf?: string | null;
+  livemode?: boolean;
+}
+
 const idOf = (value: string | { id?: string } | null | undefined): string | undefined =>
   typeof value === "string" ? value : (value?.id ?? undefined);
+
+// Stripe's list endpoints can't filter by metadata (only the eventually
+// consistent Search API can), so filter the listed page set here.
+const matchesMetadata = (
+  metadata: Record<string, string> | undefined,
+  wanted: Record<string, string> | undefined
+): boolean => !wanted || Object.entries(wanted).every(([k, v]) => metadata?.[k] === v);
+
+const mapCharge = (charge: StripeCharge): BillingPayment => {
+  const status = charge.status === "succeeded" || charge.status === "failed" ? charge.status : "pending";
+  const out: BillingPayment = {
+    id: charge.id,
+    customerId: idOf(charge.customer),
+    amount: charge.amount,
+    amountRefunded: charge.amount_refunded ?? 0,
+    currency: charge.currency,
+    status,
+    refunded: charge.refunded ?? false,
+    createdAt: new Date(charge.created * 1000),
+  };
+  if (charge.description) out.description = charge.description;
+  const pi = idOf(charge.payment_intent);
+  if (pi) out.paymentIntentId = pi;
+  if (charge.receipt_url) out.receiptUrl = charge.receipt_url;
+  if (charge.metadata) out.metadata = charge.metadata;
+  if (typeof charge.livemode === "boolean") out.livemode = charge.livemode;
+  return out;
+};
+
+const mapInvoice = (invoice: StripeInvoiceListItem): BillingInvoice => {
+  const out: BillingInvoice = {
+    id: invoice.id,
+    customerId: idOf(invoice.customer),
+    amountDue: invoice.amount_due ?? 0,
+    amountPaid: invoice.amount_paid ?? 0,
+    currency: invoice.currency,
+    createdAt: new Date(invoice.created * 1000),
+  };
+  if (invoice.number) out.number = invoice.number;
+  if (invoice.status) out.status = invoice.status;
+  const sub = idOf(invoice.subscription) ?? idOf(invoice.parent?.subscription_details?.subscription);
+  if (sub) out.subscriptionId = sub;
+  if (invoice.hosted_invoice_url) out.hostedUrl = invoice.hosted_invoice_url;
+  if (invoice.invoice_pdf) out.pdfUrl = invoice.invoice_pdf;
+  if (typeof invoice.livemode === "boolean") out.livemode = invoice.livemode;
+  return out;
+};
 
 const mapProduct = (product: StripeProduct): BillingProduct => ({
   id: product.id,
@@ -506,6 +591,66 @@ export class StripeBillingAdapter implements BillingAdapter {
     return { url: session.url };
   }
 
+  // ---- Payments, invoices, refunds ----
+
+  private async page<T extends { id: string }>(
+    path: string,
+    options: PageOptions = {}
+  ): Promise<{ data: T[]; nextCursor?: string }> {
+    let url = `${path}&limit=${clampPageSize(options.limit, 100)}`;
+    if (options.cursor) url += `&starting_after=${encodeURIComponent(options.cursor)}`;
+    const list = (await this.request<StripeList<T>>("GET", url))!;
+    const data = list.data ?? [];
+    const last = data[data.length - 1];
+    return { data, nextCursor: list.has_more && last ? last.id : undefined };
+  }
+
+  async listPayments(
+    customerId: string,
+    options?: PageOptions
+  ): Promise<{ payments: BillingPayment[]; nextCursor?: string }> {
+    const { data, nextCursor } = await this.page<StripeCharge>(
+      `/charges?customer=${encodeURIComponent(customerId)}`,
+      options
+    );
+    return { payments: data.map(mapCharge), nextCursor };
+  }
+
+  async listInvoices(
+    customerId: string,
+    options?: PageOptions
+  ): Promise<{ invoices: BillingInvoice[]; nextCursor?: string }> {
+    const { data, nextCursor } = await this.page<StripeInvoiceListItem>(
+      `/invoices?customer=${encodeURIComponent(customerId)}`,
+      options
+    );
+    return { invoices: data.map(mapInvoice), nextCursor };
+  }
+
+  async refund(input: RefundInput): Promise<BillingRefund> {
+    const body: FormObject = input.paymentId.startsWith("pi_")
+      ? { payment_intent: input.paymentId }
+      : { charge: input.paymentId };
+    if (input.amount !== undefined) body.amount = input.amount;
+    if (input.reason) body.reason = input.reason;
+    const metadata = metadataToForm(input.metadata);
+    if (metadata) body.metadata = metadata;
+    const refund = (await this.request<{
+      id: string;
+      charge?: string | { id?: string } | null;
+      amount: number;
+      currency: string;
+      status: string;
+    }>("POST", "/refunds", body))!;
+    return {
+      id: refund.id,
+      paymentId: idOf(refund.charge),
+      amount: refund.amount,
+      currency: refund.currency,
+      status: refund.status,
+    };
+  }
+
   // ---- Catalog ----
 
   private async createProduct(input: CreateProductInput): Promise<BillingProduct> {
@@ -544,9 +689,11 @@ export class StripeBillingAdapter implements BillingAdapter {
     }
   }
 
-  private async listProducts(options?: { active?: boolean }): Promise<BillingProduct[]> {
+  private async listProducts(options?: CatalogListOptions): Promise<BillingProduct[]> {
     const filter = options?.active === undefined ? "" : `?active=${options.active}`;
-    return (await this.listAll<StripeProduct>(`/products${filter}`)).map(mapProduct);
+    return (await this.listAll<StripeProduct>(`/products${filter}`))
+      .filter((p) => matchesMetadata(p.metadata, options?.metadata))
+      .map(mapProduct);
   }
 
   private async createPrice(input: CreatePriceInput): Promise<BillingPrice> {
@@ -572,10 +719,12 @@ export class StripeBillingAdapter implements BillingAdapter {
     await this.request("POST", `/prices/${encodeURIComponent(id)}`, { active: false });
   }
 
-  private async listPrices(productId: string, options?: { active?: boolean }): Promise<BillingPrice[]> {
+  private async listPrices(productId: string, options?: CatalogListOptions): Promise<BillingPrice[]> {
     let path = `/prices?product=${encodeURIComponent(productId)}`;
     if (options?.active !== undefined) path += `&active=${options.active}`;
-    return (await this.listAll<StripePrice>(path)).map(mapPrice);
+    return (await this.listAll<StripePrice>(path))
+      .filter((p) => matchesMetadata(p.metadata, options?.metadata))
+      .map(mapPrice);
   }
 
   private async configurePortal(input: ConfigurePortalInput): Promise<{ id: string }> {
