@@ -70,6 +70,11 @@ export interface CreateCheckoutInput {
   // "if_required" lets a subscription (typically a free trial) start without a
   // payment method. Stripe: `payment_method_collection`.
   paymentMethodCollection?: "always" | "if_required";
+  // What happens when a trial ends and no payment method was collected
+  // (pair with paymentMethodCollection: "if_required"): cancel the
+  // subscription, pause it, or invoice anyway (Stripe:
+  // `subscription_data.trial_settings.end_behavior.missing_payment_method`).
+  trialEndBehavior?: "cancel" | "pause" | "create_invoice";
   // Show the promotion code field on the hosted checkout page.
   allowPromotionCodes?: boolean;
   // Hosted checkout language, e.g. "auto", "en", "tr".

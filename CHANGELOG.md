@@ -2,6 +2,11 @@
 
 Every release of the `covara` package. **Security** marks fixes for vulnerabilities; **Breaking** marks changes that can need action when you upgrade. Versions before 0.17.0 are only in the git history.
 
+## 0.25.0
+
+**Added**
+- Stripe checkout `trialEndBehavior: "cancel" | "pause" | "create_invoice"` (`subscription_data.trial_settings.end_behavior.missing_payment_method`). With `paymentMethodCollection: "if_required"` it gives card-less trials that end cleanly when no card was added.
+
 ## 0.24.1
 
 **Added**

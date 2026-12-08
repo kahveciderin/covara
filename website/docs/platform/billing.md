@@ -135,6 +135,7 @@ More options (Stripe):
 |--------|------------------|---|
 | `trialDays` | `subscription_data.trial_period_days` | Free trial length |
 | `paymentMethodCollection: "if_required"` | `payment_method_collection` | Start a trial without a card. Pair it with a trial: Stripe asks for a card when the trial ends |
+| `trialEndBehavior` | `subscription_data.trial_settings.end_behavior.missing_payment_method` | When a card-less trial ends with no card: `"cancel"` the subscription, `"pause"` it (status `paused`), or `"create_invoice"` anyway |
 | `allowPromotionCodes` | `allow_promotion_codes` | Show the promo code field |
 | `locale` | `locale` | `"auto"`, `"en"`, `"tr"`, … |
 | `clientReferenceId` | `client_reference_id` | Your own reference |

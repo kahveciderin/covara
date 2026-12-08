@@ -574,6 +574,11 @@ export class StripeBillingAdapter implements BillingAdapter {
       const subscriptionData: FormObject = {};
       if (metadata) subscriptionData.metadata = metadata;
       if (input.trialDays !== undefined) subscriptionData.trial_period_days = input.trialDays;
+      if (input.trialEndBehavior) {
+        subscriptionData.trial_settings = {
+          end_behavior: { missing_payment_method: input.trialEndBehavior },
+        };
+      }
       if (Object.keys(subscriptionData).length > 0) body.subscription_data = subscriptionData;
     } else if (metadata) {
       body.payment_intent_data = { metadata };

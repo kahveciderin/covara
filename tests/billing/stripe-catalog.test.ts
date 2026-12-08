@@ -665,6 +665,22 @@ describe("Stripe coupons and promotion codes", () => {
     expect(form(calls[3].body)).toEqual({ coupon: "co_1" });
   });
 
+  it("sets the trial-end behaviour for card-less trials", async () => {
+    queue({ id: "cs_t", url: "u" });
+    await adapter.createCheckout({
+      mode: "subscription",
+      items: [{ priceId: "p" }],
+      successUrl: "s",
+      trialDays: 14,
+      paymentMethodCollection: "if_required",
+      trialEndBehavior: "cancel",
+    });
+    const body = form(calls[0].body);
+    expect(body["subscription_data[trial_settings][end_behavior][missing_payment_method]"]).toBe("cancel");
+    expect(body["subscription_data[trial_period_days]"]).toBe("14");
+    expect(body.payment_method_collection).toBe("if_required");
+  });
+
   it("applies a promotion code at checkout", async () => {
     queue({ id: "cs_9", url: "u" });
     await adapter.createCheckout({ mode: "subscription", items: [{ priceId: "p" }], successUrl: "s", promotionCodeId: "promo_1" });

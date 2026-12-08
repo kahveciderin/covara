@@ -61,6 +61,7 @@ describe.skipIf(!baseUrl)("Stripe adapter against stripe-mock", () => {
       metadata: { accountId: "org:1" },
       trialDays: 14,
       paymentMethodCollection: "if_required",
+      trialEndBehavior: "cancel",
       allowPromotionCodes: true,
       locale: "auto",
       clientReferenceId: "org:1",
