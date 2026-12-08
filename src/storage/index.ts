@@ -2,6 +2,7 @@ export type {
   StorageAdapter,
   FileMetadata,
   UploadOptions,
+  StreamUploadOptions,
   UploadResult,
   PresignedUrlOptions,
   PresignedUploadResult,
@@ -24,6 +25,9 @@ export {
   supportsMultipart,
   readObjectHead,
 } from "./types";
+
+export { createByteLimitStream, streamBodyCapped, readBodyCapped } from "./http";
+export type { StreamedBody } from "./http";
 
 export {
   sniffContentType,

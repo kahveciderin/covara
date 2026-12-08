@@ -4,6 +4,7 @@ import {
   FileMetadata,
   UploadOptions,
   UploadResult,
+  StreamUploadOptions,
   PresignedUrlOptions,
   PresignedUploadResult,
   ListObjectsOptions,
@@ -25,7 +26,13 @@ export interface R2MultipartUpload {
 }
 
 export interface R2Bucket {
-  put(key: string, value: ArrayBuffer | ArrayBufferView, options?: unknown): Promise<unknown>;
+  // A ReadableStream must have a known length (a FixedLengthStream, or a
+  // request body with Content-Length); the adapter takes care of that.
+  put(
+    key: string,
+    value: ArrayBuffer | ArrayBufferView | ReadableStream | string | null,
+    options?: unknown
+  ): Promise<unknown>;
   get(
     key: string,
     options?: { range?: { offset: number; length: number } }
@@ -91,6 +98,30 @@ const toBuffer = async (data: Buffer | Readable): Promise<Buffer> => {
 
 const MIB = 1024 * 1024;
 
+// workerd's FixedLengthStream gives a stream the known length R2 requires.
+type FixedLengthStreamCtor = new (length: number) => TransformStream<Uint8Array, Uint8Array>;
+const fixedLengthStream = (): FixedLengthStreamCtor | undefined =>
+  (globalThis as { FixedLengthStream?: FixedLengthStreamCtor }).FixedLengthStream;
+
+const collectStream = async (stream: ReadableStream<Uint8Array>): Promise<Uint8Array> => {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+};
+
 class R2BindingAdapter implements StorageAdapter {
   private bucket: R2Bucket;
   private publicUrl?: string;
@@ -113,7 +144,48 @@ class R2BindingAdapter implements StorageAdapter {
   ): Promise<UploadResult> {
     const buffer = await toBuffer(data);
 
-    const object = (await this.bucket.put(key, buffer, {
+    const object = (await this.bucket.put(key, buffer, this.putOptions(options))) as R2Object | null;
+
+    return {
+      key,
+      url: this.getUrl(key) ?? undefined,
+      etag: object?.etag ?? object?.httpEtag?.replace(/"/g, ""),
+      size: buffer.length,
+    };
+  }
+
+  // Streams straight into R2 when the length is known (through workerd's
+  // FixedLengthStream, which also errors if the stream carries a different
+  // number of bytes). Without a length R2 can't take a stream, so it buffers.
+  async uploadStream(
+    key: string,
+    stream: ReadableStream<Uint8Array>,
+    options?: StreamUploadOptions
+  ): Promise<UploadResult> {
+    const length = options?.contentLength;
+    let body: ReadableStream<Uint8Array> | Uint8Array;
+    let size: number;
+    if (length !== undefined) {
+      const Fixed = fixedLengthStream();
+      body = Fixed ? stream.pipeThrough(new Fixed(length)) : stream;
+      size = length;
+    } else {
+      body = await collectStream(stream);
+      size = body.byteLength;
+    }
+
+    const object = (await this.bucket.put(key, body, this.putOptions(options))) as R2Object | null;
+
+    return {
+      key,
+      url: this.getUrl(key) ?? undefined,
+      etag: object?.etag ?? object?.httpEtag?.replace(/"/g, ""),
+      size: object?.size ?? size,
+    };
+  }
+
+  private putOptions(options?: UploadOptions) {
+    return {
       httpMetadata: {
         contentType: options?.mimeType,
         contentEncoding: options?.contentEncoding,
@@ -121,13 +193,6 @@ class R2BindingAdapter implements StorageAdapter {
         ...(options?.contentDisposition ? { contentDisposition: options.contentDisposition } : {}),
       },
       customMetadata: options?.customMetadata,
-    })) as R2Object | null;
-
-    return {
-      key,
-      url: this.getUrl(key) ?? undefined,
-      etag: object?.etag ?? object?.httpEtag?.replace(/"/g, ""),
-      size: buffer.length,
     };
   }
 

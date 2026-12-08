@@ -486,7 +486,30 @@ export type {
   TaskRegistry,
   TaskWorker,
   TaskWorkerDbConfig,
+  TaskStatusRouteOptions,
+  TaskStatusView,
 } from "./tasks";
+export {
+  createCloudflareQueueProducer,
+  createQueueConsumer,
+  createRecurringManager,
+  mountTaskStatusRoutes,
+  createTaskStatusHandler,
+  TaskTimeoutError,
+} from "./tasks";
+
+// Workers cron: scheduled() handler
+export { createScheduledHandler } from "./server/scheduled";
+export type {
+  ScheduledHandler,
+  ScheduledHandlerOptions,
+  ScheduledJob,
+  ScheduledJobContext,
+  ScheduledJobOutcome,
+  ScheduledEventLike,
+  ExecutionContextLike,
+  ScheduledRecurringOptions,
+} from "./server/scheduled";
 
 // Relations
 export {

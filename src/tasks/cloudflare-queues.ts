@@ -12,6 +12,18 @@ import { DEFAULT_RESULT_TTL_MS } from "./worker";
 
 const MAX_QUEUE_DELAY_SECONDS = 12 * 60 * 60;
 
+// Thrown (and used as the abort reason) when a Queues-consumed task runs past
+// its `timeout`. The message stays "Task timeout" for compatibility with
+// `retryOn` checks written against the old plain Error.
+export class TaskTimeoutError extends Error {
+  readonly timeoutMs: number;
+  constructor(timeoutMs: number) {
+    super("Task timeout");
+    this.name = "TaskTimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export interface QueueSendOptions {
   delaySeconds?: number;
   contentType?: string;
@@ -83,7 +95,7 @@ const buildMessage = <TInput>(
     priority: options?.priority ?? task.priority ?? 50,
     scheduledFor,
     createdAt: now,
-    ...(options?.idempotencyKey ?? task.idempotencyKey?.(input)
+    ...((options?.idempotencyKey ?? task.idempotencyKey?.(input))
       ? {
           idempotencyKey:
             options?.idempotencyKey ?? task.idempotencyKey?.(input),
@@ -97,66 +109,6 @@ const delaySecondsFor = (message: QueueTaskMessage): number | undefined => {
   if (diff <= 0) return undefined;
   return Math.ceil(diff / 1000);
 };
-
-export const createCloudflareQueueProducer = (
-  binding: QueueBindingLike<QueueTaskMessage>
-): CloudflareQueueProducer => ({
-  async enqueue<TInput>(
-    task: TaskDefinition<TInput>,
-    input: TInput,
-    options?: ScheduleOptions
-  ): Promise<string> {
-    const message = buildMessage(task, input, options);
-    const delaySeconds = delaySecondsFor(message);
-    await binding.send(
-      message as QueueTaskMessage,
-      delaySeconds !== undefined ? { delaySeconds } : undefined
-    );
-    return message.taskId;
-  },
-
-  async enqueueBatch<TInput>(
-    task: TaskDefinition<TInput>,
-    inputs: TInput[],
-    options?: ScheduleOptions
-  ): Promise<string[]> {
-    const messages = inputs.map((input) => buildMessage(task, input, options));
-
-    if (binding.sendBatch) {
-      await binding.sendBatch(
-        messages.map((message) => {
-          const delaySeconds = delaySecondsFor(message);
-          return {
-            body: message as QueueTaskMessage,
-            ...(delaySeconds !== undefined ? { options: { delaySeconds } } : {}),
-          };
-        })
-      );
-    } else {
-      for (const message of messages) {
-        const delaySeconds = delaySecondsFor(message);
-        await binding.send(
-          message as QueueTaskMessage,
-          delaySeconds !== undefined ? { delaySeconds } : undefined
-        );
-      }
-    }
-
-    return messages.map((message) => message.taskId);
-  },
-});
-
-export interface QueueConsumerConfig {
-  kv: KVAdapter;
-  registry: TaskRegistry;
-  workerId?: string;
-  db?: unknown;
-  onDlqEnqueue?: DeadLetterQueueOptions["onDlqEnqueue"];
-}
-
-export interface QueueConsumer<TInput = unknown> {
-  process(batch: MessageBatchLike<QueueTaskMessage<TInput>>): Promise<void>;
-}
 
 const toTask = (message: QueueTaskMessage): Task => ({
   id: message.taskId,
@@ -174,8 +126,96 @@ const toTask = (message: QueueTaskMessage): Task => ({
   ...(message.originalTaskId !== undefined && {
     originalTaskId: message.originalTaskId,
   }),
-  ...(message.replayCount !== undefined && { replayCount: message.replayCount }),
+  ...(message.replayCount !== undefined && {
+    replayCount: message.replayCount,
+  }),
 });
+
+export interface CloudflareQueueProducerOptions {
+  // When set, each enqueued task is recorded as "pending" in task storage
+  // right away, so a client can poll its status (mountTaskStatusRoutes)
+  // before the consumer picks it up. Use the same KV the consumer uses.
+  kv?: KVAdapter;
+}
+
+export const createCloudflareQueueProducer = (
+  binding: QueueBindingLike<QueueTaskMessage>,
+  producerOptions: CloudflareQueueProducerOptions = {}
+): CloudflareQueueProducer => {
+  const storage = producerOptions.kv
+    ? createTaskStorage(producerOptions.kv)
+    : null;
+  const record = async (messages: QueueTaskMessage[]): Promise<void> => {
+    if (!storage) return;
+    for (const message of messages) {
+      await storage.store({ ...toTask(message), status: "pending" });
+    }
+  };
+
+  return {
+    async enqueue<TInput>(
+      task: TaskDefinition<TInput>,
+      input: TInput,
+      options?: ScheduleOptions
+    ): Promise<string> {
+      const message = buildMessage(task, input, options);
+      await record([message as QueueTaskMessage]);
+      const delaySeconds = delaySecondsFor(message);
+      await binding.send(
+        message as QueueTaskMessage,
+        delaySeconds !== undefined ? { delaySeconds } : undefined
+      );
+      return message.taskId;
+    },
+
+    async enqueueBatch<TInput>(
+      task: TaskDefinition<TInput>,
+      inputs: TInput[],
+      options?: ScheduleOptions
+    ): Promise<string[]> {
+      const messages = inputs.map((input) =>
+        buildMessage(task, input, options)
+      );
+      await record(messages as QueueTaskMessage[]);
+
+      if (binding.sendBatch) {
+        await binding.sendBatch(
+          messages.map((message) => {
+            const delaySeconds = delaySecondsFor(message);
+            return {
+              body: message as QueueTaskMessage,
+              ...(delaySeconds !== undefined
+                ? { options: { delaySeconds } }
+                : {}),
+            };
+          })
+        );
+      } else {
+        for (const message of messages) {
+          const delaySeconds = delaySecondsFor(message);
+          await binding.send(
+            message as QueueTaskMessage,
+            delaySeconds !== undefined ? { delaySeconds } : undefined
+          );
+        }
+      }
+
+      return messages.map((message) => message.taskId);
+    },
+  };
+};
+
+export interface QueueConsumerConfig {
+  kv: KVAdapter;
+  registry: TaskRegistry;
+  workerId?: string;
+  db?: unknown;
+  onDlqEnqueue?: DeadLetterQueueOptions["onDlqEnqueue"];
+}
+
+export interface QueueConsumer<TInput = unknown> {
+  process(batch: MessageBatchLike<QueueTaskMessage<TInput>>): Promise<void>;
+}
 
 export const createQueueConsumer = (
   config: QueueConsumerConfig
@@ -197,13 +237,10 @@ export const createQueueConsumer = (
     message: QueueMessageLike<QueueTaskMessage>
   ): Promise<void> => {
     const payload = message.body;
-    const definition = registry.get(payload.name) as
-      | TaskDefinition
-      | undefined;
+    const definition = registry.get(payload.name) as TaskDefinition | undefined;
 
     const task = toTask(payload);
-    const attemptNumber =
-      message.attempts ?? payload.attempt + 1;
+    const attemptNumber = message.attempts ?? payload.attempt + 1;
 
     if (!definition) {
       await storage.store({ ...task, status: "pending" });
@@ -222,7 +259,22 @@ export const createQueueConsumer = (
       definition.idempotencyRetentionMs ?? DEFAULT_IDEMPOTENCY_RETENTION_MS;
     const resultTtlMs = definition.resultTtlMs ?? DEFAULT_RESULT_TTL_MS;
 
-    await storage.store({ ...task, status: "running", startedAt: Date.now() });
+    // A record may already exist ("pending" from a producer with `kv`, or
+    // "scheduled" from an earlier attempt): move it so the status index stays
+    // consistent. Otherwise write it fresh.
+    const prior = await storage.get(task.id);
+    if (prior) {
+      await storage.updateStatus(task.id, prior.status, "running", {
+        startedAt: Date.now(),
+        attempt: payload.attempt,
+      });
+    } else {
+      await storage.store({
+        ...task,
+        status: "running",
+        startedAt: Date.now(),
+      });
+    }
 
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -257,9 +309,16 @@ export const createQueueConsumer = (
         },
       };
 
+      // On timeout the task's signal is aborted (so a cooperative handler can
+      // stop its fetches / loops) and the attempt fails with a TaskTimeoutError,
+      // which goes through the normal retry path like any other failure.
       const timeoutMs = definition.timeout ?? 30000;
       const timeoutPromise = new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error("Task timeout")), timeoutMs);
+        timeout = setTimeout(() => {
+          const timeoutError = new TaskTimeoutError(timeoutMs);
+          controller.abort(timeoutError);
+          reject(timeoutError);
+        }, timeoutMs);
       });
 
       const result = await Promise.race([
@@ -292,7 +351,10 @@ export const createQueueConsumer = (
           workerId: undefined,
         });
         message.retry({
-          delaySeconds: Math.min(MAX_QUEUE_DELAY_SECONDS, Math.ceil(backoff / 1000)),
+          delaySeconds: Math.min(
+            MAX_QUEUE_DELAY_SECONDS,
+            Math.ceil(backoff / 1000)
+          ),
         });
       } else {
         await dlq.add({ ...task, attempt: attemptNumber }, err.message);
@@ -304,9 +366,7 @@ export const createQueueConsumer = (
   };
 
   return {
-    async process(
-      batch: MessageBatchLike<QueueTaskMessage>
-    ): Promise<void> {
+    async process(batch: MessageBatchLike<QueueTaskMessage>): Promise<void> {
       for (const message of batch.messages) {
         await runMessage(message);
       }
