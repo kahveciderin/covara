@@ -1,0 +1,79 @@
+// Runs every Stripe adapter call against stripe-mock, which rejects parameters
+// that aren't in Stripe's OpenAPI spec. Opt-in:
+//   docker run --rm -p 12111:12111 stripe/stripe-mock
+//   STRIPE_MOCK_URL=http://localhost:12111/v1 npx vitest run tests/billing/stripe-mock.test.ts
+import { describe, it, expect } from "vitest";
+import { createStripeAdapter, STRIPE_RECOMMENDED_API_VERSION } from "@/billing";
+
+const baseUrl = process.env.STRIPE_MOCK_URL;
+
+describe.skipIf(!baseUrl)("Stripe adapter against stripe-mock", () => {
+  const stripe = createStripeAdapter({ apiKey: "sk_test_123", baseUrl, apiVersion: STRIPE_RECOMMENDED_API_VERSION });
+  const catalog = stripe.catalog!;
+
+  it("accepts every catalog call", async () => {
+    const product = await catalog.createProduct({ name: "Pro", description: "d", metadata: { plan: "pro" } });
+    expect(product.id).toMatch(/^prod_/);
+    await catalog.updateProduct(product.id, { name: "Pro 2", active: true, metadata: { plan: "pro" } });
+    const price = await catalog.createPrice({
+      productId: product.id,
+      currency: "usd",
+      unitAmount: 1900,
+      interval: "month",
+      intervalCount: 1,
+      lookupKey: "pro_m",
+      transferLookupKey: true,
+      nickname: "Pro monthly",
+      metadata: { plan: "pro" },
+    });
+    expect(price.id).toMatch(/^price_/);
+    await catalog.createPrice({ productId: product.id, currency: "usd", unitAmount: 500 });
+    await catalog.archivePrice(price.id);
+    expect(Array.isArray(await catalog.listPrices!(product.id, { active: true }))).toBe(true);
+    expect(Array.isArray(await catalog.listProducts!({ active: true }))).toBe(true);
+    const portal = await catalog.configurePortal!({
+      products: [{ productId: product.id, priceIds: [price.id] }],
+      prorationBehavior: "create_prorations",
+      returnUrl: "https://app.test/billing",
+      headline: "Acme",
+      privacyPolicyUrl: "https://app.test/privacy",
+      termsOfServiceUrl: "https://app.test/terms",
+      metadata: { v: 1 },
+    });
+    expect(portal.id).toMatch(/^bpc_/);
+    await catalog.configurePortal!({ id: portal.id, allowCancel: false, allowSwitch: false });
+    const endpoint = await catalog.createWebhookEndpoint!({
+      url: "https://app.test/api/billing/webhook",
+      events: ["checkout.session.completed", "customer.subscription.updated"],
+      apiVersion: STRIPE_RECOMMENDED_API_VERSION,
+      description: "covara",
+    });
+    expect(endpoint.id).toMatch(/^we_/);
+  });
+
+  it("accepts checkout with every option, portal sessions with a configuration, and meter usage", async () => {
+    const session = await stripe.createCheckout({
+      mode: "subscription",
+      items: [{ priceId: "price_123" }],
+      successUrl: "https://app.test/ok",
+      cancelUrl: "https://app.test/cancel",
+      customerEmail: "a@b.c",
+      metadata: { accountId: "org:1" },
+      trialDays: 14,
+      paymentMethodCollection: "if_required",
+      allowPromotionCodes: true,
+      locale: "auto",
+      clientReferenceId: "org:1",
+    });
+    expect(session.id).toMatch(/^cs_/);
+    await stripe.createCheckout({
+      mode: "payment",
+      items: [{ priceId: "price_123" }],
+      successUrl: "https://app.test/ok",
+      metadata: { accountId: "org:1" },
+    });
+    const portal = await stripe.createPortalSession!("cus_123", "https://app.test", { configurationId: "bpc_123" });
+    expect(portal.url).toBeTruthy();
+    await stripe.reportUsage({ eventName: "events", customerId: "cus_123", quantity: 5, identifier: "u1", timestamp: new Date() });
+  });
+});

@@ -11,7 +11,7 @@ Covara's auth and system features touch a handful of tables. This page lists **e
 
 There are three categories:
 
-- **Framework-owned SQL tables** — `auth_sessions`, `auth_accounts`, `auth_api_keys`, `auth_verification_tokens`, `auth_passkeys`, and the billing tables `billing_credit_entries`, `billing_credit_balances`, `billing_subscriptions`. Covara ships their schema and (optionally) migrates them. You can rename them and remap their columns.
+- **Framework-owned SQL tables** — `auth_sessions`, `auth_accounts`, `auth_api_keys`, `auth_verification_tokens`, `auth_passkeys`, and the billing tables `billing_credit_entries`, `billing_credit_balances`, `billing_subscriptions`, `covara_billing_events`. Covara ships their schema and (optionally) migrates them. You can rename them and remap their columns.
 - **App-supplied tables** — your **users** table and (if you use file uploads) a **files** table. Covara never owns these; it reaches them through callbacks/resources you provide. You only need to satisfy a required shape.
 - **Not database tables** — the **changelog** and **rate limits** are backed by the [KV store](../platform/kv.md) (or memory), *not* DB tables. The example app defines `changelog`/`rate_limits` tables for illustration, but the framework does not read them.
 
@@ -103,6 +103,31 @@ One row per account: `account` (primary key), `balance`, `version` (all required
 
 The local mirror of provider subscription state that [billing reconciliation](../platform/billing.md#reconciliation) diffs against, written by `createDrizzleSubscriptionStore`. Required: `id` (primary key), `provider`, `customerId` (indexed), `status`, `updatedAt`. Optional: `account`, `priceId`, `productId`, `quantity`, `currentPeriodStart`, `currentPeriodEnd`, `cancelAtPeriodEnd`, `trialEndsAt`, `metadata` (JSON), `source` (`webhook` \| `reconcile`).
 
+### `covara_billing_events`
+
+Webhook dedupe for apps without a global KV, written by `createDrizzleEventDedupeStore` (see [Webhooks](../platform/billing.md#webhooks)). One row per provider event id:
+
+| Key | SQLite | Postgres | |
+|-----|--------|----------|---|
+| `id` | `TEXT PRIMARY KEY NOT NULL` | `TEXT PRIMARY KEY NOT NULL` | Provider event id. Required |
+| `state` | `TEXT NOT NULL` | `TEXT NOT NULL` | `done`, or `processing:<uuid>` while a delivery holds the lease. Required |
+| `expiresAt` | `INTEGER NOT NULL` (ms) | `TIMESTAMP(3) NOT NULL` | When the lease or the done marker lapses. Required |
+| `updatedAt` | `INTEGER NOT NULL` (ms) | `TIMESTAMP(3) NOT NULL` | Optional |
+
+Index: `covara_billing_events_expires_idx` on `expiresAt` (pruning deletes rows whose `expiresAt` has passed). If you write the migration yourself, on Postgres:
+
+```sql
+CREATE TABLE IF NOT EXISTS covara_billing_events (
+  "id" TEXT PRIMARY KEY NOT NULL,
+  "state" TEXT NOT NULL,
+  "expiresAt" TIMESTAMP(3) NOT NULL,
+  "updatedAt" TIMESTAMP(3) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS covara_billing_events_expires_idx ON covara_billing_events ("expiresAt");
+```
+
+Declare it in your schema with `billingEventsSqlite` / `billingEventsPg`, or bring your own table and pass the bundle to the store.
+
 Override them like any other internal table:
 
 ```typescript
@@ -110,7 +135,9 @@ const internal = defineInternalSchema({
   creditEntries: { table: myLedger, fieldMap: { account: myLedger.ownerId } },
   creditBalances: { table: myBalances, fieldMap: { account: myBalances.ownerId } },
   billingSubscriptions: { table: mySubs },
+  billingEvents: { table: myEvents, fieldMap: { id: myEvents.eventId } },
 });
+const dedupe = createDrizzleEventDedupeStore({ db, schema: internal });
 const credits = createDrizzleCreditsLedger({ db, schema: internal });
 const subscriptions = createDrizzleSubscriptionStore({ db, schema: internal });
 ```

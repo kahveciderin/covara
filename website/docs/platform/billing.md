@@ -33,6 +33,21 @@ What `items[].priceId` means per provider, and the verified webhook header:
 | Paddle | Price id (`pri_…`) | `paddle-signature` (`ts:payload`) |
 | Polar | Product/price id | Standard Webhooks (`webhook-signature`) |
 
+### Stripe API versions
+
+Pin the Stripe API version on the adapter and on the webhook endpoint, so a new account's default version can't change response shapes under you:
+
+```typescript
+import { createStripeAdapter, STRIPE_RECOMMENDED_API_VERSION } from "covara/billing";
+
+const adapter = createStripeAdapter({
+  apiKey: env.STRIPE_SECRET_KEY,
+  apiVersion: STRIPE_RECOMMENDED_API_VERSION, // "2025-03-31.basil"
+});
+```
+
+Without `apiVersion` the adapter sends no `Stripe-Version` header and gets the account's default. The parser reads both shapes, and is tested against every version in `STRIPE_TESTED_API_VERSIONS` (`2025-02-24.acacia`, `2025-03-31.basil`): the subscription period from the subscription or (basil) its first item, the invoice's subscription from `invoice.subscription` or (basil) `invoice.parent.subscription_details`, and the line's price from `line.price` or (basil) `line.pricing.price_details`. When a pre-basil field is present it wins. `baseUrl` points the adapter elsewhere, e.g. `http://localhost:12111/v1` for [stripe-mock](https://github.com/stripe/stripe-mock).
+
 ## `createBilling`
 
 ```typescript
@@ -51,6 +66,26 @@ const billing = createBilling({
 
 `BillingPlan`: `{ key, priceId, name?, type?: "subscription"|"one_time"|"usage", credits?, interval?, metadata? }`. `credits` is granted to the account automatically when a payment for that plan succeeds (see [Webhooks](#webhooks)).
 
+### Plans from your database
+
+When an admin edits plans in the app, pass a function instead of an array. It's read on every `checkoutPlan`, `getPlan`, `listPlans` and webhook, so a saved change applies to the next checkout without rebuilding `billing`:
+
+```typescript
+const billing = createBilling({
+  adapter,
+  plans: async () => {
+    const rows = await db.select().from(billingPrices).where(eq(billingPrices.status, "active"));
+    return rows.map((r) => ({ key: `${r.planKey}_${r.interval}`, priceId: r.stripePriceId, type: "subscription" }));
+  },
+});
+
+await billing.getPlan("pro_month");
+await billing.listPlans();
+billing.setPlans(otherSource); // replace the source at runtime
+```
+
+The function runs on each call, so cache inside it if the query is expensive. `billing.plan(key)` stays synchronous: it works with an array or a synchronous function and throws for an async one (use `await billing.getPlan(key)`). Keep archived prices in the list while subscriptions still use them, so their webhooks still resolve a `planKey`.
+
 ## Checkout
 
 ```typescript
@@ -65,6 +100,60 @@ const session = await billing.checkoutPlan("pro_monthly", {
 
 Or build directly with `billing.checkout({ mode, items, successUrl, ... })` — `mode` is `"subscription"` or `"payment"`; `checkoutPlan` infers it from the plan's `type`.
 
+On Stripe, `metadata` is set on the Checkout Session and copied to the subscription (`subscription_data.metadata`) or, in payment mode, to the payment intent, so `subscription.*` and invoice events resolve the same account as `checkout.completed`.
+
+More options (Stripe):
+
+| Option | Stripe parameter | |
+|--------|------------------|---|
+| `trialDays` | `subscription_data.trial_period_days` | Free trial length |
+| `paymentMethodCollection: "if_required"` | `payment_method_collection` | Start a trial without a card. Pair it with a trial: Stripe asks for a card when the trial ends |
+| `allowPromotionCodes` | `allow_promotion_codes` | Show the promo code field |
+| `locale` | `locale` | `"auto"`, `"en"`, `"tr"`, … |
+| `clientReferenceId` | `client_reference_id` | Your own reference |
+
+## Catalog
+
+Products, prices and the hosted portal can be managed from your app (an admin screen) instead of the provider dashboard. `billing.catalog` is the adapter's `BillingCatalog`; the Stripe adapter implements all of it. On adapters without a catalog its calls reject with a `BillingError`; check `billing.adapter.catalog` to tell.
+
+```typescript
+const product = await billing.catalog.createProduct({ name: "Pro", metadata: { plan: "pro" } });
+await billing.catalog.updateProduct(product.id, { name: "Pro", description: "For teams" });
+
+const monthly = await billing.catalog.createPrice({
+  productId: product.id,
+  currency: "usd",
+  unitAmount: 1900,          // minor units
+  interval: "month",         // omit for a one-time price
+  lookupKey: "pro_month",
+  transferLookupKey: true,   // move the lookup key from the price that had it
+});
+
+await billing.catalog.archivePrice(oldPriceId);              // existing subscriptions keep it
+await billing.catalog.listPrices?.(product.id, { active: true });
+await billing.catalog.listProducts?.({ active: true });
+```
+
+Prices are immutable at every provider: to change an amount, create a new price and archive the old one. Subscriptions on the old price keep it until you move them (`billing.adapter.updateSubscription(id, { priceId })`).
+
+**Portal.** Stripe's portal only offers plan switching for the products and prices in its configuration. Create one from the same catalog, then pass its id to portal sessions:
+
+```typescript
+const { id } = await billing.catalog.configurePortal!({
+  products: [{ productId: product.id, priceIds: [monthly.id, yearly.id] }],
+  prorationBehavior: "create_prorations",
+  returnUrl: "https://app.acme.com/billing",
+});
+// update it later: configurePortal({ id, products: [...] })
+
+await billing.portal(customerId, returnUrl, { configurationId: id });
+// or createBillingRouter(billing, { getPortalConfigurationId: () => id })
+```
+
+`ConfigurePortalInput`: `products`, `allowSwitch` (default: true when `products` is non-empty), `allowQuantityUpdate` (default true), `prorationBehavior`, `allowCancel` (default true), `cancelMode` (`"at_period_end"` by default), `invoiceHistory` and `paymentMethodUpdate` (default true), `returnUrl`, `headline`, `privacyPolicyUrl`, `termsOfServiceUrl`, `metadata`. A configuration made through the API is never the account default, so pass its id.
+
+**Webhook endpoint.** `catalog.createWebhookEndpoint({ url, events, apiVersion })` returns `{ id, secret }`. Stripe shows the secret only at creation: store it as your `webhookSecret`.
+
 ## Subscriptions & usage
 
 ```typescript
@@ -74,7 +163,15 @@ await billing.adapter.updateSubscription("sub_123", { priceId: "price_higher_tie
 await billing.reportUsage({ subscriptionItemId: "si_123", quantity: 42, action: "increment" });
 ```
 
-`BillingSubscription` is normalized: `{ id, customerId, status, priceId?, currentPeriodStart?, currentPeriodEnd?, cancelAtPeriodEnd?, metadata?, provider }`, with `status ∈ active|trialing|past_due|canceled|paused|incomplete|expired|unpaid`.
+`BillingSubscription` is normalized: `{ id, customerId, status, priceId?, productId?, quantity?, currentPeriodStart?, currentPeriodEnd?, cancelAtPeriodEnd?, trialEndsAt?, metadata?, livemode?, provider }`, with `status ∈ active|trialing|past_due|canceled|paused|incomplete|expired|unpaid`. `livemode` is set where the provider reports it (Stripe), so one webhook route can refuse events from the wrong mode.
+
+**Stripe Billing Meters.** Stripe removed usage records in `2025-03-31.basil`; report to a meter instead:
+
+```typescript
+await billing.reportUsage({ eventName: "api_calls", customerId: "cus_123", quantity: 42, identifier: requestId });
+```
+
+`identifier` makes the meter event idempotent. Without `eventName`, `reportUsage` uses `subscriptionItemId` and the legacy usage records API, as before. On Polar, `eventName` (or `subscriptionItemId`) is the ingested event's name.
 
 :::note Paddle
 `reportUsage` and the hosted portal are managed differently on Paddle and throw a clear `BillingError` / are unavailable; usage is driven by Paddle prices.
@@ -121,7 +218,7 @@ const page = await billing.credits.historyPage(accountId, { limit: 100, cursor }
 const event = await billing.handleWebhook(rawBody, headers);
 ```
 
-`handleWebhook` verifies the provider signature (when `webhookSecret` is set), **de-duplicates** retried deliveries by event id (via [KV](./kv.md)), resolves the matched `planKey`/`creditsToGrant`, and on `payment.succeeded` **auto-grants** the plan's credits to the resolved account (from `metadata.accountId`/`userId`, else the customer id). It then calls your `onEvent` and finally records `subscription.*` state in the local [subscription store](#reconciliation). Normalized `BillingEvent.type`: `checkout.completed | subscription.created | subscription.updated | subscription.canceled | payment.succeeded | payment.failed | unknown`.
+`handleWebhook` verifies the provider signature (when `webhookSecret` is set), **de-duplicates** retried deliveries by event id (via [KV](./kv.md), or the `dedupe` store below), resolves the matched `planKey`/`creditsToGrant`, and on `payment.succeeded` **auto-grants** the plan's credits to the resolved account (from `metadata.accountId`/`userId`, else the customer id). It then calls your `onEvent` and finally records `subscription.*` state in the local [subscription store](#reconciliation). Normalized `BillingEvent.type`: `checkout.completed | subscription.created | subscription.updated | subscription.canceled | payment.succeeded | payment.failed | unknown`. `event.subscriptionId` is set whenever the payload names a subscription, including a checkout session whose `subscription` isn't expanded and an invoice; `event.livemode` comes from the provider (Stripe).
 
 Failure handling:
 
@@ -129,6 +226,16 @@ Failure handling:
 - While a delivery is being processed, a concurrent duplicate gets **409** (`handleWebhook` throws `BillingWebhookInFlightError`), so the provider retries later instead of hooks running twice. A crashed handler's claim lapses after `webhookLeaseMs` (default 5 minutes).
 - A bad signature gets **400** (`BillingWebhookSignatureError`).
 - Auto-grants pass `billing:<provider>:<event id>` as the ledger idempotency key, so a redelivery never double-grants, even after the 24h dedupe window or if the KV lost the dedupe record.
+
+**Dedupe without a KV.** With no global KV, deliveries aren't de-duplicated by default. Pass a durable store on the `covara_billing_events` [internal table](../auth/internal-tables.md#covara_billing_events):
+
+```typescript
+import { createBilling, createDrizzleEventDedupeStore } from "covara/billing";
+
+const billing = createBilling({ adapter, dedupe: createDrizzleEventDedupeStore({ db }) });
+```
+
+It keeps processed event ids for 7 days (`webhookDedupeTtlMs`; Stripe retries for up to 3) and deletes lapsed rows at most once an hour. `dedupe` takes any `BillingEventDedupeStore` (`claim`, `complete`, `release`), or `false` to turn dedupe off even with a KV.
 
 A retry after a partial failure can run `onEvent` again, so make `onEvent` idempotent (key side effects on `event.id`).
 

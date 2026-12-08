@@ -2,6 +2,24 @@
 
 Every release of the `covara` package. **Security** marks fixes for vulnerabilities; **Breaking** marks changes that can need action when you upgrade. Versions before 0.17.0 are only in the git history.
 
+## 0.22.0
+
+**Added**
+- Billing catalog: `BillingAdapter.catalog` / `billing.catalog` with `createProduct`, `updateProduct`, `listProducts`, `createPrice`, `archivePrice`, `listPrices`, `configurePortal` (switchable products and prices, cancellation, proration) and `createWebhookEndpoint`, so products and prices can be managed from an in-app admin. Implemented for Stripe; on other adapters the calls reject with a `BillingError`.
+- `billing.portal(customerId, returnUrl, { configurationId })`, and `getPortalConfigurationId` on `createBillingRouter`.
+- `createBilling({ plans })` takes a function (sync or async), read on every checkout and webhook. New `billing.getPlan(key)`, `billing.listPlans()` and `billing.setPlans(source)`. `billing.plan(key)` throws for an async source.
+- Stripe checkout: `paymentMethodCollection` (`"if_required"` starts a trial without a card), `allowPromotionCodes`, `locale`, `clientReferenceId`.
+- Stripe API `2025-03-31.basil` and later: the subscription period is read from the subscription's items, the invoice's subscription from `invoice.parent`, and the line's price from `pricing.price_details`, when the pre-basil fields are missing. `STRIPE_TESTED_API_VERSIONS` and `STRIPE_RECOMMENDED_API_VERSION` are exported; `apiVersion` is still unset by default.
+- Stripe Billing Meters: `reportUsage({ eventName, customerId, quantity, identifier? })`. `subscriptionItemId` is now optional in the type (the adapters that need it throw without it).
+- `BillingSubscription.livemode`, `BillingEvent.livemode`, and `BillingEvent.subscriptionId` (also for `checkout.completed` with an unexpanded subscription, and invoices).
+- Durable webhook dedupe without a KV: `createBilling({ dedupe: createDrizzleEventDedupeStore({ db }) })` on the new `covara_billing_events` internal table (`billingEventsSqlite` / `billingEventsPg`, overridable through `defineInternalSchema({ billingEvents })`). `dedupe: false` turns dedupe off.
+- `createStripeAdapter({ baseUrl })`, e.g. for stripe-mock.
+
+**Behavior changes**
+- Stripe checkout copies `metadata` to the subscription (`subscription_data.metadata`), or to the payment intent in payment mode, as `CreateCheckoutInput.metadata` was documented to do. Subscriptions created from now on carry your `accountId`, so their `subscription.*` events resolve that account (and the subscription store records it) instead of falling back to the Stripe customer id.
+- A Stripe invoice event with no metadata of its own takes the subscription's metadata (`subscription_details` / `parent.subscription_details`), so `payment.succeeded` resolves the same account as the subscription's events. Credits auto-granted for a new subscription go to its `accountId`; existing subscriptions without metadata still resolve to the customer id.
+- `migrateInternal` creates one more table, `covara_billing_events`.
+
 ## 0.21.1
 
 **Fixed**

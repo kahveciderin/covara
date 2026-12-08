@@ -122,6 +122,7 @@ function TodoList() {
 - **One Interface, Four Providers** - `covara/billing` over **Stripe**, **Lemon Squeezy**, **Paddle**, and **Polar.sh** (fetch-based, no SDK deps, Workers-safe)
 - **Plans, One-Time & Usage** - Define subscription/one-time/usage plans by key; checkout, subscription management, `reportUsage`, hosted portal
 - **Credits Ledger** - Durable Drizzle-backed ledger (append-only journal, no overdraw under concurrency, idempotency keys, full paginated history) with a KV ledger kept for back-compat
+- **Catalog** - create products, prices and portal configurations from an in-app admin (`billing.catalog`, Stripe); plans can come from your database (`plans: async () => ...`)
 - **Reconciliation** - `billing.reconcile()` / `reconcileAll()` repair subscription state missed by webhooks, plus a recurring `createBillingReconcileTask`
 - **Webhooks** - Per-provider signature verification, idempotent delivery dedupe (marked seen only after handlers succeed), and exactly-once credit granting on `payment.succeeded`
 - **Router & Client** - `createBillingRouter` plus `client.billing.*` and `useCredits`/`useSubscription`/`useCheckout` hooks

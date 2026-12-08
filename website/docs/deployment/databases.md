@@ -77,6 +77,7 @@ The auth and billing subsystems persist state in seven framework-owned tables. T
 | `billing_credit_entries` | Append-only credits journal | [`createDrizzleCreditsLedger`](../platform/billing.md#credits-ledger) |
 | `billing_credit_balances` | Per-account credit balance + version | [`createDrizzleCreditsLedger`](../platform/billing.md#credits-ledger) |
 | `billing_subscriptions` | Local mirror of provider subscriptions | [Billing reconciliation](../platform/billing.md#reconciliation) |
+| `covara_billing_events` | Webhook dedupe without a KV | [`createDrizzleEventDedupeStore`](../platform/billing.md#webhooks) |
 
 Timestamps are stored as Unix-epoch integers on SQLite (`{ mode: "timestamp" }`, milliseconds for the billing tables) and as `TIMESTAMP` on Postgres.
 
