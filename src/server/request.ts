@@ -126,7 +126,7 @@ export const isTrustedProxyRequest = (c: Context): boolean => {
   return false;
 };
 
-export const readJsonBody =async (c: Context): Promise<unknown> => {
+export const readJsonBody = async (c: Context): Promise<unknown> => {
   const text = await c.req.text();
   if (!text) return {};
   try {
