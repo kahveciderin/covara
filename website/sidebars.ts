@@ -101,6 +101,7 @@ const sidebars: SidebarsConfig = {
       items: [
         "deployment/node",
         "deployment/workers",
+        "deployment/multi-app",
         "deployment/databases",
         "deployment/durable-object-kv",
         "deployment/environment-variables",

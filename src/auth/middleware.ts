@@ -4,7 +4,7 @@ import {
   AuthAdapter,
   AuthMiddlewareOptions,
 } from "./types";
-import { UnauthorizedError } from "@/resource/error";
+import { UnauthorizedError, ForbiddenError } from "@/resource/error";
 import { UserContext } from "@/resource/types";
 import { getClientIP } from "@/server/request";
 
@@ -79,6 +79,66 @@ export const requirePermission = (permission: string): MiddlewareHandler => {
   };
 };
 
+/**
+ * Every role a user has, from `user.roles` (array or string),
+ * `user.metadata.roles` (array or string) and `user.metadata.role` (string or
+ * array), de-duplicated.
+ */
+export const getUserRoles = (user: UserContext | null | undefined): string[] => {
+  if (!user) return [];
+  const roles = new Set<string>();
+  const add = (value: unknown): void => {
+    if (typeof value === "string") {
+      if (value !== "") roles.add(value);
+    } else if (Array.isArray(value)) {
+      for (const v of value) if (typeof v === "string" && v !== "") roles.add(v);
+    }
+  };
+  add((user as UserContext & { roles?: unknown }).roles);
+  add(user.metadata?.roles);
+  add(user.metadata?.role);
+  return [...roles];
+};
+
+/** Whether the user has at least one of `roles` (see {@link getUserRoles}). */
+export const hasAnyRole = (
+  user: UserContext | null | undefined,
+  roles: readonly string[]
+): boolean => {
+  const own = getUserRoles(user);
+  return roles.some((role) => own.includes(role));
+};
+
+/**
+ * Lets the request through when the user has at least one of `roles`, read
+ * from `user.metadata.role`, `user.metadata.roles` and `user.roles`.
+ * Signed out → 401; signed in without the role → 403.
+ *
+ * Differs from {@link requireRole}, which only reads the single string
+ * `user.metadata.role` and answers 401 in both cases; that one is unchanged
+ * for compatibility.
+ */
+export const requireAnyRole = (...roles: string[]): MiddlewareHandler => {
+  if (roles.length === 0) {
+    throw new Error("requireAnyRole: name at least one role");
+  }
+  return async (c, next) => {
+    const user = c.get("user");
+    if (!user) {
+      throw new UnauthorizedError("Authentication required");
+    }
+    if (!hasAnyRole(user, roles)) {
+      throw new ForbiddenError(`One of roles [${roles.join(", ")}] required`);
+    }
+    return next();
+  };
+};
+
+/**
+ * Only reads the single string `user.metadata.role`, and answers 401 even for
+ * a signed-in user without the role. Prefer {@link requireAnyRole} (403, role
+ * arrays) in new code.
+ */
 export const requireRole = (...roles: string[]): MiddlewareHandler => {
   return async (c, next) => {
     const user = c.get("user");

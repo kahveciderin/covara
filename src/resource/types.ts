@@ -221,8 +221,19 @@ export interface UserContext {
   metadata?: Record<string, unknown>;
 }
 
+/**
+ * What a scope can see about the request besides the user. Optional, so scopes
+ * written as `(user) => ...` keep working.
+ */
+export interface ScopeContext {
+  /** The app resolved for this request by `resolveApp`, or null. */
+  app: string | null;
+  /** The request's Hono context, or null when resolved outside a request. */
+  context: HonoContext | null;
+}
+
 export interface ScopeFunction {
-  (user: UserContext): CompiledScope | Promise<CompiledScope>;
+  (user: UserContext, ctx?: ScopeContext): CompiledScope | Promise<CompiledScope>;
 }
 
 export interface ScopeConfig {

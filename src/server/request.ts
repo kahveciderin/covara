@@ -106,7 +106,27 @@ export const getClientIP = (c: Context): string => {
   return peer;
 };
 
-export const readJsonBody = async (c: Context): Promise<unknown> => {
+/**
+ * Whether the request came through a proxy that `trustProxy` says to believe,
+ * so its forwarding headers (X-Forwarded-Host, X-Forwarded-Proto) may be read.
+ * - `false` and `"cloudflare"`: no (Cloudflare forwards the real Host itself
+ *   and doesn't set X-Forwarded-Host).
+ * - a hop count `n`: yes when `n > 0`.
+ * - a list: yes when the socket peer is listed.
+ */
+export const isTrustedProxyRequest = (c: Context): boolean => {
+  const { trustProxy } = clientIpConfig;
+  if (typeof trustProxy === "number") return trustProxy > 0;
+  if (Array.isArray(trustProxy)) {
+    const peer = (c.env as NodeIncoming | undefined)?.incoming?.socket?.remoteAddress;
+    if (!peer) return false;
+    const parsed = parseIp(stripPort(peer));
+    return !!parsed && inRanges(parsed, trustProxy);
+  }
+  return false;
+};
+
+export const readJsonBody =async (c: Context): Promise<unknown> => {
   const text = await c.req.text();
   if (!text) return {};
   try {

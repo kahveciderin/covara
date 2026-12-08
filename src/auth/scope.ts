@@ -3,6 +3,7 @@ import { allScope } from "./rsql";
 import { UnauthorizedError, ForbiddenError } from "@/resource/error";
 import { DENY_ALL_FILTER } from "@/resource/filter";
 import { readEnv } from "@/server/env";
+import { getRequestContext } from "@/server/request-context";
 
 export type Operation = "read" | "create" | "update" | "delete" | "subscribe";
 
@@ -62,7 +63,8 @@ export class ScopeResolver {
       return allScope();
     }
 
-    const scope = await scopeFn(user);
+    const context = getRequestContext();
+    const scope = await scopeFn(user, { app: context?.get("app") ?? null, context });
     return scope;
   }
 

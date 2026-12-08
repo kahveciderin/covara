@@ -39,6 +39,7 @@ export type {
   ResourceConfig,
   ScopeConfig,
   ScopeFunction,
+  ScopeContext,
   BatchConfig,
   CustomOperator,
   LifecycleHooks,
@@ -124,6 +125,9 @@ export {
   requireAuth,
   optionalAuth,
   requireRole,
+  requireAnyRole,
+  getUserRoles,
+  hasAnyRole,
   requirePermission,
   getUser,
   rateByUser,
@@ -292,9 +296,37 @@ export type {
 // Server runtime helpers
 export { createSSEStream, formatSSE, formatSSEComment } from "./server/sse";
 export type { SSEWriter, SSEStreamOptions, SSEMessage } from "./server/sse";
-export { getClientIP, readJsonBody, configureClientIp, type TrustProxy, type ClientIpOptions } from "./server/request";
+export { getClientIP, isTrustedProxyRequest, readJsonBody, configureClientIp, type TrustProxy, type ClientIpOptions } from "./server/request";
 export { type AppSSELimits } from "./resource/sse-limits";
 export { requireUser, isAuthenticated as isContextAuthenticated, getSession as getContextSession } from "./server/context";
+export {
+  requestContextMiddleware,
+  getRequestContext,
+  runWithRequestContext,
+} from "./server/request-context";
+export {
+  resolveApp,
+  getApp,
+  requireApp,
+  getRequestHost,
+  normalizeHost,
+  type ResolveAppOptions,
+  type AppHostMap,
+  type AppHostResolver,
+} from "./server/app-resolver";
+export {
+  createImpersonationMiddleware,
+  setImpersonationPredicate,
+  setImpersonationUserResolver,
+  markImpersonate,
+  getImpersonation,
+  recordImpersonationStart,
+  type ImpersonationMode,
+  type ImpersonationOptions,
+  type ImpersonationInfo,
+  type ImpersonationStartEvent,
+  type ImpersonationUserResolver,
+} from "./server/impersonation";
 export { readEnv, isDebugEnabled, isProduction } from "./server/env";
 export { beginShutdown, isShuttingDown, onShutdown } from "./server/lifecycle";
 export type { ShutdownHook } from "./server/lifecycle";

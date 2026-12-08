@@ -94,6 +94,8 @@ app.get("/admin", requireRole("admin"), (c) => c.json({ ok: true }));
 app.post("/posts", requirePermission("posts:create"), async (c) => { /* ... */ });
 ```
 
+`requireAnyRole("admin", "support")` reads roles from `user.metadata.role`, `user.metadata.roles` and `user.roles`, and answers 401 when signed out but **403** when signed in without the role. `requireRole` keeps its original behaviour: only the string `user.metadata.role`, and 401 in both cases.
+
 ## Authorization
 
 Authentication answers *who is this*; **authorization** answers *what can they touch*. Covara enforces row-level access with [RSQL scopes](./scopes.md) on every read, write, subscription, and search — combined with the request filter and impossible to bypass from the client. See [Authorization scopes](./scopes.md) and [Secure queries](./secure-queries.md).

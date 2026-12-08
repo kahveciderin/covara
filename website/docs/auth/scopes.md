@@ -31,6 +31,8 @@ useResource(postsTable, {
 | `` rsql`<expr>` `` | Allow only rows matching the expression. |
 | ``` rsql`` ``` (empty) / `emptyScope()` | Deny — no rows. |
 
+A scope also receives an optional second argument, `{ app, context }`: the app [resolved from the Host](../deployment/multi-app.md#the-app-in-scopes-and-hooks) (or `null`) and the request's Hono context (`null` outside a request). `(user) => ...` scopes don't need it.
+
 Operations: `read`, `create`, `update`, `delete`, `subscribe`. Omitting one does **not** deny it: any signed-in user is then allowed on every row (see the warning below). Return `emptyScope()` to deny.
 
 :::caution Scopes select rows, they don't validate written values
