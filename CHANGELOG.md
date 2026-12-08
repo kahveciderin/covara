@@ -2,6 +2,36 @@
 
 Every release of the `covara` package. **Security** marks fixes for vulnerabilities; **Breaking** marks changes that can need action when you upgrade. Versions before 0.17.0 are only in the git history.
 
+## 0.24.0
+
+**Added: several apps on one Worker**
+- `resolveApp({ apps, fallback, unknownHost, trustForwardedHost })` resolves an app from the Host header into the typed `app` context variable. Also `getApp(c?)`, `requireApp`, `getRequestHost`, `normalizeHost` and `isTrustedProxyRequest`. X-Forwarded-Host is read only from a proxy `trustProxy` trusts.
+- Request context: `createCovara` runs each request in an AsyncLocalStorage context (`getRequestContext`, `runWithRequestContext`). Scopes get an optional second argument `{ app, context }`, so scopes written as `(user) => …` keep working.
+- Read-only impersonation: `createImpersonationMiddleware({ mode: "read-only" | "read-write" | fn, predicate, resolveUser, audit })` refuses every write with 403 while impersonating, and logs an `impersonation.start` admin audit entry (who, whom, when, mode, app, ip). `createCovara({ impersonation })` mounts it without the admin UI. With `adminUI` it's still on by default; `impersonation: false` turns it off.
+- `requireAnyRole(...roles)`: 401 when signed out, 403 when the role is missing. Roles are read from `metadata.role`, `metadata.roles` and `user.roles`. Also `getUserRoles` and `hasAnyRole`. `requireRole` is unchanged.
+- Docs: "Several apps on one Worker".
+
+**Added: Workers runtime**
+- `createScheduledHandler(...)` for Workers cron: the recurring tick, search outbox, blob deletions and custom jobs, run under `ctx.waitUntil`.
+- Cloudflare Queues: a timeout now aborts `ctx.signal` (`TaskTimeoutError`) and retries. `createCloudflareQueueProducer(binding, { kv })` records tasks at enqueue, and task status moves pending → running → done.
+- `mountTaskStatusRoutes(app, { authorize })` / `createTaskStatusHandler`: poll a task's status and progress. `authorize` is required, unauthorized and missing tasks both get 404, and the input is never echoed.
+- Streaming uploads: `StorageAdapter.uploadStream`. The R2 binding adapter streams (FixedLengthStream when the length is known). A file resource `POST` accepts a raw body (`X-Filename` or `?filename=`), streamed with a size cap (413). Multipart is unchanged.
+- A workerd smoke test (`pnpm test:workers`, Miniflare: D1, DO-KV sessions, R2, Queues, scheduled) runs in CI and before every publish.
+- `defineTask` handlers get a typed `TaskContext` (`reportProgress`, `db`, `signal`).
+
+**Added: billing**
+- Stripe `refund({ paymentId, amount?, reason? })` (a charge or PaymentIntent), `listPayments` and `listInvoices` (paged), on the adapter and on `billing`.
+- Catalog coupons and promotion codes: `createCoupon`, `deleteCoupon`, `listCoupons`, `createPromotionCode`, `archivePromotionCode`, `listPromotionCodes`. The adapter sends the promotion-code shape of your pinned API version (2025-09-30.clover changed it), and tries both when unpinned.
+- `listProducts` / `listPrices` / `listCoupons` / `listPromotionCodes` filter by `metadata` (e.g. `{ app }`).
+- Checkout `promotionCodeId` applies a code up front.
+
+**Fixed**
+- `cookieSession` logout didn't clear a cookie set with `cookieOptions.domain` (e.g. one login shared across subdomains). The session was deleted server-side, but the cookie stayed. It's now cleared with the same path and domain. The same fix applies to the auth-adapter bridge's logout.
+- The CSRF token cookie takes `cookieOptions.domain`.
+
+**Behavior changes**
+- On Cloudflare Workers, `createCovara` needs the `nodejs_compat` (or `nodejs_als`) compatibility flag for the request context. Covara already needed `nodejs_compat` for `node:crypto`.
+
 ## 0.23.0
 
 **Added**
