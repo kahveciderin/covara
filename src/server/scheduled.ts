@@ -21,6 +21,9 @@ export interface ExecutionContextLike {
 
 export interface ScheduledJobContext<Env = unknown> {
   event: ScheduledEventLike;
+  // The cron expression that fired (Workers always sets it); "" when the
+  // handler is called by hand without one.
+  cron: string;
   env: Env;
   ctx: ExecutionContextLike;
   now: number;
@@ -124,6 +127,7 @@ export const createScheduledHandler = <Env = unknown>(
       const resolved = typeof options === "function" ? await options(env) : options;
       const context: ScheduledJobContext<Env> = {
         event,
+        cron: event.cron ?? "",
         env,
         ctx,
         now: event.scheduledTime ?? Date.now(),
@@ -161,5 +165,23 @@ export const createScheduledHandler = <Env = unknown>(
     // doesn't await the returned promise.
     ctx.waitUntil(promise.catch(() => undefined));
     return promise;
+  };
+};
+
+// The same handler typed for `ExportedHandler<Env>["scheduled"]`, which must
+// return void: assign it directly in `export default { scheduled }`. Use
+// createScheduledHandler when you want the per-job outcomes.
+export type WorkersScheduledHandler<Env = unknown> = (
+  event: ScheduledEventLike,
+  env: Env,
+  ctx: ExecutionContextLike
+) => Promise<void>;
+
+export const createWorkersScheduledHandler = <Env = unknown>(
+  options: Parameters<typeof createScheduledHandler<Env>>[0]
+): WorkersScheduledHandler<Env> => {
+  const handler = createScheduledHandler<Env>(options);
+  return async (event, env, ctx) => {
+    await handler(event, env, ctx);
   };
 };

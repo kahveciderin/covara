@@ -531,7 +531,7 @@ export {
 } from "./tasks";
 
 // Workers cron: scheduled() handler
-export { createScheduledHandler } from "./server/scheduled";
+export { createScheduledHandler, createWorkersScheduledHandler } from "./server/scheduled";
 export type {
   ScheduledHandler,
   ScheduledHandlerOptions,
@@ -541,6 +541,7 @@ export type {
   ScheduledEventLike,
   ExecutionContextLike,
   ScheduledRecurringOptions,
+  WorkersScheduledHandler,
 } from "./server/scheduled";
 
 // Relations

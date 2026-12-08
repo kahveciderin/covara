@@ -13,7 +13,7 @@ import {
   type QueueMessageLike,
 } from "@/tasks/cloudflare-queues";
 import { mountTaskStatusRoutes, createTaskStatusHandler } from "@/tasks/status-route";
-import { createScheduledHandler } from "@/server/scheduled";
+import { createScheduledHandler, createWorkersScheduledHandler } from "@/server/scheduled";
 
 const fakeMessage = (body: QueueTaskMessage, attempts = 1) => ({
   id: crypto.randomUUID(),
@@ -244,5 +244,23 @@ describe("createScheduledHandler", () => {
     const producer = createCloudflareQueueProducer({ send: async (m) => void sent.push(m) });
     await createScheduledHandler({ recurring: { kv, producer } })({}, {}, fakeCtx());
     expect(sent.map((m) => m.name)).toEqual(["gone"]);
+  });
+});
+
+describe("createWorkersScheduledHandler", () => {
+  it("is assignable to a Workers ExportedHandler['scheduled'] and passes cron to jobs", async () => {
+    // Shapes of @cloudflare/workers-types' ScheduledController / ExecutionContext.
+    interface ScheduledController { readonly scheduledTime: number; readonly cron: string; noRetry(): void }
+    interface ExecutionContext { waitUntil(promise: Promise<unknown>): void; passThroughOnException(): void }
+    type ExportedScheduled<Env> = (controller: ScheduledController, env: Env, ctx: ExecutionContext) => void | Promise<void>;
+
+    const seen: string[] = [];
+    const scheduled: ExportedScheduled<{ A: string }> = createWorkersScheduledHandler<{ A: string }>({
+      jobs: { mine: ({ cron }) => void seen.push(cron) },
+    });
+    const ctx: ExecutionContext = { waitUntil: () => undefined, passThroughOnException: () => undefined };
+    const result = await scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now(), noRetry: () => undefined }, { A: "x" }, ctx);
+    expect(result).toBeUndefined();
+    expect(seen).toEqual(["*/5 * * * *"]);
   });
 });

@@ -155,7 +155,7 @@ There's no long-lived poller on Workers. Tasks run on [Cloudflare Queues](../pla
 ```typescript
 // src/worker.ts
 import {
-  createScheduledHandler, createCloudflareQueueProducer, createQueueConsumer,
+  createWorkersScheduledHandler, createCloudflareQueueProducer, createQueueConsumer,
   createDurableObjectKV, getTaskRegistry,
 } from "covara";
 export { CovaraKVDurableObject } from "covara";
@@ -166,7 +166,7 @@ export default {
   queue: async (batch: MessageBatch, env: Env) =>
     createQueueConsumer({ kv: createDurableObjectKV(env.COVARA_KV), registry: getTaskRegistry() }).process(batch),
 
-  scheduled: createScheduledHandler((env: Env) => {
+  scheduled: createWorkersScheduledHandler((env: Env) => {
     const kv = createDurableObjectKV(env.COVARA_KV);
     return {
       // fire due recurring schedules (scheduleRecurring, the billing reconcile task, ...) onto the queue
@@ -174,12 +174,12 @@ export default {
       searchOutbox: true,   // drainSearchOutbox(): needs the global KV + search
       blobDeletions: true,  // drainBlobDeletions(): deferred deletes from file resources
       jobs: {
-        // your own work; check event.cron to run only on some triggers
-        nightlyReport: async ({ event, env }) => { if (event.cron === "0 3 * * *") await sendReport(env); },
+        // your own work; check cron to run only on some triggers
+        nightlyReport: async ({ cron, env }) => { if (cron === "0 3 * * *") await sendReport(env); },
       },
     };
   }),
-};
+} satisfies ExportedHandler<Env>;
 ```
 
 ```toml
@@ -187,7 +187,7 @@ export default {
 crons = ["* * * * *", "0 3 * * *"]
 ```
 
-All jobs run concurrently under `ctx.waitUntil`; one failing doesn't stop the others. Failures go to `onError(error, job, context)` (default: logged), and `throwOnError: true` rethrows after everything settles so the invocation shows as failed in the dashboard. The handler resolves to `[{ job, ok, result | error }]`. Pass a plain options object instead of a function when nothing depends on `env`. Notes:
+All jobs run concurrently under `ctx.waitUntil`; one failing doesn't stop the others. Failures go to `onError(error, job, context)` (default: logged), and `throwOnError: true` rethrows after everything settles so the invocation shows as failed in the dashboard. `createWorkersScheduledHandler` returns `Promise<void>`, so it fits `ExportedHandler<Env>["scheduled"]`; `createScheduledHandler` takes the same options and resolves to `[{ job, ok, result | error }]` instead (useful in tests). Each job gets `cron` (the expression that fired) next to `event`, `env`, `ctx` and `now`. Pass a plain options object instead of a function when nothing depends on `env`. Notes:
 
 - The cron period is the resolution of recurring schedules: run it every minute if you have minute-level schedules.
 - A tick only enqueues; the tasks run in the queue consumer, under its limits.

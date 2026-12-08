@@ -2,6 +2,12 @@
 
 Every release of the `covara` package. **Security** marks fixes for vulnerabilities; **Breaking** marks changes that can need action when you upgrade. Versions before 0.17.0 are only in the git history.
 
+## 0.24.1
+
+**Added**
+- `createWorkersScheduledHandler(options)`: the same handler as `createScheduledHandler`, typed to return `Promise<void>`, so it's assignable to `ExportedHandler<Env>["scheduled"]` from @cloudflare/workers-types. `createScheduledHandler` still resolves to the per-job outcomes.
+- Scheduled jobs get `cron: string` in their context: the expression that fired, or `""` when called by hand.
+
 ## 0.24.0
 
 **Added: several apps on one Worker**
