@@ -7,7 +7,7 @@ description: A provider-agnostic email layer — Resend and Cloudflare Email Ser
 
 # Email
 
-Covara ships a small, provider-agnostic email layer: a unified `EmailAdapter` interface, adapters for **Resend** and the **Cloudflare Email Service**, and a fluent **template builder** that renders responsive, client-safe HTML plus a plaintext fallback. Import from `covara` or `covara/email`.
+Covara ships a small, provider-agnostic email layer: a unified `EmailAdapter` interface, adapters for **Resend** (and Resend-compatible services such as **mailgate**) and the **Cloudflare Email Service**, and a fluent **template builder** that renders responsive, client-safe HTML plus a plaintext fallback. Import from `covara` or `covara/email`.
 
 ## Configure an adapter
 
@@ -33,6 +33,18 @@ setGlobalEmail(
 ```
 
 `messageClass` is optional — if omitted, the adapter loads `cloudflare:email` dynamically at send time — but passing it explicitly is recommended (avoids the dynamic import and any bundler edge cases). Both adapters are Workers-safe (Resend via `fetch`, Cloudflare via the binding).
+
+### Mailgate (shared Cloudflare sender)
+
+Mailgate is a Worker in front of Cloudflare Email Sending that speaks the Resend API, so one deployment serves every app and domain. Each app gets its own key, which may only send from that app's domains:
+
+```typescript
+import { createMailgateAdapter, setGlobalEmail } from "covara/email";
+
+setGlobalEmail(createMailgateAdapter({ baseUrl: env.MAILGATE_URL, apiKey: env.MAILGATE_API_KEY }));
+```
+
+It sends the same payload, `Idempotency-Key` and error handling as the Resend adapter: a 4xx other than 408/429 is permanent (for example 403 for a sender domain the key doesn't own); 429 and 5xx are retried, honouring `Retry-After`. `createResendAdapter({ apiKey, baseUrl })` points the Resend adapter at any other Resend-compatible service.
 
 ## Sending
 

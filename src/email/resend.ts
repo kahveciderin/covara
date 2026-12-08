@@ -11,6 +11,15 @@ import { EmailDeliveryError, isPermanentStatus, parseRetryAfter } from "./errors
 
 export interface ResendAdapterConfig {
   apiKey: string;
+  // API base for a Resend-compatible service. Default "https://api.resend.com".
+  baseUrl?: string;
+}
+
+export interface MailgateAdapterConfig {
+  // Your mailgate deployment, e.g. "https://mailgate.example.workers.dev".
+  baseUrl: string;
+  // The app's mailgate key; it may only send from the app's own domains.
+  apiKey: string;
 }
 
 interface ResendAttachment {
@@ -32,8 +41,7 @@ interface ResendPayload {
   tags?: { name: string; value: string }[];
 }
 
-const RESEND_SEND_URL = "https://api.resend.com/emails";
-const RESEND_BATCH_URL = "https://api.resend.com/emails/batch";
+const RESEND_BASE_URL = "https://api.resend.com";
 
 const toBase64 = (content: string | Uint8Array): string => {
   if (typeof content === "string") return content;
@@ -102,11 +110,14 @@ const toPayload = (message: EmailMessage): ResendPayload => {
 };
 
 export class ResendAdapter implements EmailAdapter {
-  readonly provider = "resend";
+  readonly provider: string;
   private apiKey: string;
+  private baseUrl: string;
 
-  constructor(config: ResendAdapterConfig) {
+  constructor(config: ResendAdapterConfig, provider = "resend") {
     this.apiKey = config.apiKey;
+    this.baseUrl = (config.baseUrl ?? RESEND_BASE_URL).replace(/\/+$/, "");
+    this.provider = provider;
   }
 
   private headers(options?: SendEmailOptions): Record<string, string> {
@@ -127,7 +138,7 @@ export class ResendAdapter implements EmailAdapter {
       });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      throw new EmailDeliveryError(`resend: request failed: ${detail}`, {
+      throw new EmailDeliveryError(`${this.provider}: request failed: ${detail}`, {
         provider: this.provider,
         cause: error,
       });
@@ -142,7 +153,7 @@ export class ResendAdapter implements EmailAdapter {
       detail = "";
     }
     throw new EmailDeliveryError(
-      `resend: send failed with status ${response.status}${detail ? `: ${detail}` : ""}`,
+      `${this.provider}: send failed with status ${response.status}${detail ? `: ${detail}` : ""}`,
       {
         provider: this.provider,
         status: response.status,
@@ -153,7 +164,7 @@ export class ResendAdapter implements EmailAdapter {
   }
 
   async send(message: EmailMessage, options?: SendEmailOptions): Promise<SendEmailResult> {
-    const response = await this.post(RESEND_SEND_URL, toPayload(message), options);
+    const response = await this.post(`${this.baseUrl}/emails`, toPayload(message), options);
 
     if (!response.ok) return this.fail(response);
 
@@ -165,7 +176,7 @@ export class ResendAdapter implements EmailAdapter {
     messages: EmailMessage[],
     options?: SendEmailOptions
   ): Promise<SendEmailResult[]> {
-    const response = await this.post(RESEND_BATCH_URL, messages.map(toPayload), options);
+    const response = await this.post(`${this.baseUrl}/emails/batch`, messages.map(toPayload), options);
 
     if (!response.ok) return this.fail(response);
 
@@ -180,3 +191,10 @@ export class ResendAdapter implements EmailAdapter {
 
 export const createResendAdapter = (config: ResendAdapterConfig): EmailAdapter =>
   new ResendAdapter(config);
+
+// Mailgate: the shared Cloudflare Email Sending service, which speaks the
+// Resend API. Same payload, idempotency and error handling as Resend.
+export const createMailgateAdapter = (config: MailgateAdapterConfig): EmailAdapter => {
+  if (!config.baseUrl) throw new Error("createMailgateAdapter: baseUrl is required");
+  return new ResendAdapter(config, "mailgate");
+};

@@ -676,6 +676,7 @@ export {
   createEmail,
   EmailBuilder,
   createResendAdapter,
+  createMailgateAdapter,
   createCloudflareEmailAdapter,
   buildMimeMessage,
   createDurableEmailAdapter,

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { createResendAdapter } from "@/email/resend";
+import { createMailgateAdapter, createResendAdapter } from "@/email/resend";
 import { EmailMessage } from "@/email/types";
 
 const okResponse = (body: unknown): Response =>
@@ -142,5 +142,50 @@ describe("Resend Email Adapter", () => {
     await expect(
       adapter.sendBatch!([{ from: "a@b.com", to: "c@d.com", subject: "s" }])
     ).rejects.toThrow(/resend.*500/);
+  });
+});
+
+describe("Mailgate adapter and a custom Resend base URL", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("posts the Resend payload to the mailgate base URL with the key and idempotency key", async () => {
+    fetchMock.mockResolvedValueOnce(okResponse({ id: "mg_1" }));
+    const adapter = createMailgateAdapter({ baseUrl: "https://mailgate.example.dev/", apiKey: "mg_key" });
+    const result = await adapter.send(
+      { from: "Vedulo <no-reply@vedulo.com>", to: "a@b.c", subject: "Hi", text: "x" },
+      { idempotencyKey: "reset:1" }
+    );
+    expect(result).toEqual({ id: "mg_1", provider: "mailgate" });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://mailgate.example.dev/emails");
+    expect(init.headers).toMatchObject({ Authorization: "Bearer mg_key", "Idempotency-Key": "reset:1" });
+    expect(JSON.parse(init.body)).toEqual({ from: "Vedulo <no-reply@vedulo.com>", to: ["a@b.c"], subject: "Hi", text: "x" });
+
+    fetchMock.mockResolvedValueOnce(okResponse({ data: [{ id: "mg_2" }] }));
+    await adapter.sendBatch!([{ from: "no-reply@vedulo.com", to: "a@b.c", subject: "S" }]);
+    expect(fetchMock.mock.calls[1][0]).toBe("https://mailgate.example.dev/emails/batch");
+  });
+
+  it("names mailgate in errors and keeps the permanent/retryable split", async () => {
+    fetchMock.mockResolvedValueOnce(errResponse(403, "domain not allowed"));
+    const adapter = createMailgateAdapter({ baseUrl: "https://mg.test", apiKey: "k" });
+    await expect(adapter.send({ from: "x@other.com", to: "a@b.c", subject: "S" })).rejects.toMatchObject({
+      message: expect.stringContaining("mailgate: send failed with status 403"),
+      permanent: true,
+    });
+    expect(() => createMailgateAdapter({ baseUrl: "", apiKey: "k" })).toThrow(/baseUrl/);
+  });
+
+  it("lets the Resend adapter target another base URL", async () => {
+    fetchMock.mockResolvedValueOnce(okResponse({ id: "1" }));
+    await createResendAdapter({ apiKey: "k", baseUrl: "https://proxy.test/v1" }).send({ from: "a@b.c", to: "a@b.c", subject: "S" });
+    expect(fetchMock.mock.calls[0][0]).toBe("https://proxy.test/v1/emails");
   });
 });
