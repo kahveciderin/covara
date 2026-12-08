@@ -46,6 +46,18 @@ setGlobalEmail(createMailgateAdapter({ baseUrl: env.MAILGATE_URL, apiKey: env.MA
 
 It sends the same payload, `Idempotency-Key` and error handling as the Resend adapter: a 4xx other than 408/429 is permanent (for example 403 for a sender domain the key doesn't own); 429 and 5xx are retried, honouring `Retry-After`. `createResendAdapter({ apiKey, baseUrl })` points the Resend adapter at any other Resend-compatible service.
 
+When the app also runs on Cloudflare, call mailgate through a [service binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/) instead of the public URL:
+
+```typescript
+createMailgateAdapter({
+  baseUrl: "https://mailgate.internal", // only used to build the request URL
+  apiKey: env.MAILGATE_API_KEY,
+  fetch: (input, init) => env.MAILGATE.fetch(input, init),
+});
+```
+
+Mailgate answers 401 for a bad key, 403 for a sender domain the key doesn't own, 409 for an `Idempotency-Key` reused with a different body (the same body replays the original id), 413 over 25 MiB, 422 for a bad payload or a suppressed recipient (`recipient_suppressed`, after a hard bounce), and 429 with `Retry-After`. Only 429 and 5xx are retried.
+
 ## Sending
 
 ```typescript

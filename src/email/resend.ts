@@ -13,6 +13,9 @@ export interface ResendAdapterConfig {
   apiKey: string;
   // API base for a Resend-compatible service. Default "https://api.resend.com".
   baseUrl?: string;
+  // Replaces the global fetch, e.g. a Worker service binding:
+  // `fetch: (input, init) => env.MAILGATE.fetch(input, init)`.
+  fetch?: (input: string, init: RequestInit) => Promise<Response>;
 }
 
 export interface MailgateAdapterConfig {
@@ -20,6 +23,10 @@ export interface MailgateAdapterConfig {
   baseUrl: string;
   // The app's mailgate key; it may only send from the app's own domains.
   apiKey: string;
+  // Replaces the global fetch. With a Worker service binding to mailgate:
+  // `fetch: (input, init) => env.MAILGATE.fetch(input, init)` (the baseUrl host
+  // is then only used to build the URL).
+  fetch?: (input: string, init: RequestInit) => Promise<Response>;
 }
 
 interface ResendAttachment {
@@ -113,8 +120,10 @@ export class ResendAdapter implements EmailAdapter {
   readonly provider: string;
   private apiKey: string;
   private baseUrl: string;
+  private fetchImpl?: ResendAdapterConfig["fetch"];
 
   constructor(config: ResendAdapterConfig, provider = "resend") {
+    this.fetchImpl = config.fetch;
     this.apiKey = config.apiKey;
     this.baseUrl = (config.baseUrl ?? RESEND_BASE_URL).replace(/\/+$/, "");
     this.provider = provider;
@@ -131,7 +140,7 @@ export class ResendAdapter implements EmailAdapter {
 
   private async post(url: string, body: unknown, options?: SendEmailOptions): Promise<Response> {
     try {
-      return await fetch(url, {
+      return await (this.fetchImpl ?? fetch)(url, {
         method: "POST",
         headers: this.headers(options),
         body: JSON.stringify(body),

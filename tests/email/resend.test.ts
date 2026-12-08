@@ -189,3 +189,32 @@ describe("Mailgate adapter and a custom Resend base URL", () => {
     expect(fetchMock.mock.calls[0][0]).toBe("https://proxy.test/v1/emails");
   });
 });
+
+describe("Mailgate adapter with a fetch override (service binding)", () => {
+  it("sends through the given fetch instead of the global one", async () => {
+    const global = vi.fn();
+    vi.stubGlobal("fetch", global);
+    const binding = vi.fn(async () => okResponse({ id: "mg_sb" }));
+    const adapter = createMailgateAdapter({ baseUrl: "https://mailgate.internal", apiKey: "k", fetch: binding });
+    const result = await adapter.send({ from: "no-reply@vedulo.com", to: "a@b.c", subject: "S" });
+    expect(result.id).toBe("mg_sb");
+    expect(binding).toHaveBeenCalledWith("https://mailgate.internal/emails", expect.objectContaining({ method: "POST" }));
+    expect(global).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("treats 422 recipient_suppressed as permanent and 429 as retryable with Retry-After", async () => {
+    const res = (status: number, retryAfter?: string): Response =>
+      ({
+        ok: false,
+        status,
+        headers: { get: (h: string) => (h.toLowerCase() === "retry-after" ? retryAfter ?? null : null) },
+        text: async () => JSON.stringify({ statusCode: status, name: "x", message: "y" }),
+      }) as unknown as Response;
+    const f = vi.fn().mockResolvedValueOnce(res(422)).mockResolvedValueOnce(res(429, "7"));
+    const adapter = createMailgateAdapter({ baseUrl: "https://mg", apiKey: "k", fetch: f });
+    const msg = { from: "a@vedulo.com", to: "b@c.d", subject: "S" };
+    await expect(adapter.send(msg)).rejects.toMatchObject({ permanent: true, status: 422 });
+    await expect(adapter.send(msg)).rejects.toMatchObject({ permanent: false, status: 429, retryAfterMs: 7000 });
+  });
+});

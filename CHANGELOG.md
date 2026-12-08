@@ -2,6 +2,12 @@
 
 Every release of the `covara` package. **Security** marks fixes for vulnerabilities; **Breaking** marks changes that can need action when you upgrade. Versions before 0.17.0 are only in the git history.
 
+## 0.23.0
+
+**Added**
+- `createMailgateAdapter({ baseUrl, apiKey, fetch? })`: sends through mailgate, the shared Cloudflare Email Sending service with a Resend-compatible API. It uses the same payload, `Idempotency-Key` and error handling as the Resend adapter, and its errors name `mailgate`.
+- `createResendAdapter({ apiKey, baseUrl?, fetch? })`: point it at another Resend-compatible service, or pass a `fetch` (e.g. a Worker service binding).
+
 ## 0.22.0
 
 **Added**
