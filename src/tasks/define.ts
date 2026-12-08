@@ -1,14 +1,12 @@
 import { z } from "zod";
-import { TaskDefinition, RetryConfig, DebounceConfig } from "./types";
+import { TaskDefinition, TaskContext, RetryConfig, DebounceConfig } from "./types";
 
 export interface DefineTaskOptions<TInput, TOutput> {
   name: string;
   input?: z.ZodSchema<TInput>;
   output?: z.ZodSchema<TOutput>;
-  handler: (
-    ctx: { taskId: string; attempt: number; workerId: string; signal: AbortSignal; scheduledAt: Date; startedAt: Date },
-    input: TInput
-  ) => Promise<TOutput>;
+  // The full TaskContext (reportProgress, db, ...) is passed at runtime.
+  handler: (ctx: TaskContext, input: TInput) => Promise<TOutput>;
   retry?: RetryConfig;
   timeout?: number;
   priority?: number;

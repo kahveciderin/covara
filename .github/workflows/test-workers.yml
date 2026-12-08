@@ -1,0 +1,34 @@
+# workerd smoke test: bundles a small Covara Worker (D1 resource, DO-KV
+# sessions, R2 upload, Queues task, cron) and runs it in Miniflare. Local
+# only, no network; takes well under a minute.
+name: test-workers
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: test-workers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm test:workers

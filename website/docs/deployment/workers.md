@@ -2,7 +2,7 @@
 id: workers
 title: Deploy on Cloudflare Workers
 sidebar_label: Cloudflare Workers
-description: Run a Covara app at the edge — D1/Postgres, nodejs_compat, the Durable Object KV for shared state, cross-process subscription fan-out, and SSE cost notes.
+description: Run a Covara app at the edge — D1/Postgres, nodejs_compat, the Durable Object KV for shared state and sessions, cron via a scheduled() handler, Queues tasks and their limits, streaming R2 uploads, and SSE cost notes.
 ---
 
 # Deploy on Cloudflare Workers
@@ -117,6 +117,16 @@ new_sqlite_classes = ["CovaraKVDurableObject"]
 
 Projects from `npx covara create --template cloudflare` wire all of this up. See [Durable Object KV](./durable-object-kv.md) for how it works.
 
+### Sessions in the Durable Object KV
+
+The default session store is in-memory (per isolate), so on Workers give `cookieSession` a KV-backed store. Set the cookie `domain` to share one login across subdomains (`app.example.com`, `admin.example.com`, ...):
+
+```typescript
+session: cookieSession({ getUserById, store: new KVSessionStore({ kv: createDurableObjectKV(env.COVARA_KV) }), cookieOptions: { domain: ".example.com" } }),
+```
+
+`KVSessionStore` is exported from `covara/auth`.
+
 ## Scaling across instances
 
 Run as many instances as you like behind a load balancer. For realtime to stay correct, give every instance a shared distributed [KV](../platform/kv.md) (Redis on Node, the Durable Object KV on Workers) and initialize it via `initializeKV` so subscription fan-out is wired up:
@@ -138,7 +148,82 @@ Cloudflare bills **CPU time, not wall-clock time**. A long-lived idle SSE subscr
 
 ## Background tasks on the edge
 
-There's no long-lived poller on Workers — use the [Cloudflare Queues adapter](../platform/tasks.md#cloudflare-queues), and drain the [search outbox](../core/search.md#transactional-outbox-at-least-once-indexing) from a `scheduled` handler.
+There's no long-lived poller on Workers. Tasks run on [Cloudflare Queues](../platform/tasks.md#cloudflare-queues), and anything that needs a timer (recurring tasks, the search outbox drain, blob deletions) runs from a Cron Trigger through `createScheduledHandler`.
+
+### Cron: the scheduled() handler
+
+```typescript
+// src/worker.ts
+import {
+  createScheduledHandler, createCloudflareQueueProducer, createQueueConsumer,
+  createDurableObjectKV, getTaskRegistry,
+} from "covara";
+export { CovaraKVDurableObject } from "covara";
+
+export default {
+  fetch: (request: Request, env: Env, ctx: ExecutionContext) => (app ??= buildApp(env)).fetch(request, env, ctx),
+
+  queue: async (batch: MessageBatch, env: Env) =>
+    createQueueConsumer({ kv: createDurableObjectKV(env.COVARA_KV), registry: getTaskRegistry() }).process(batch),
+
+  scheduled: createScheduledHandler((env: Env) => {
+    const kv = createDurableObjectKV(env.COVARA_KV);
+    return {
+      // fire due recurring schedules (scheduleRecurring, the billing reconcile task, ...) onto the queue
+      recurring: { kv, producer: createCloudflareQueueProducer(env.TASK_QUEUE, { kv }), registry: getTaskRegistry() },
+      searchOutbox: true,   // drainSearchOutbox(): needs the global KV + search
+      blobDeletions: true,  // drainBlobDeletions(): deferred deletes from file resources
+      jobs: {
+        // your own work; check event.cron to run only on some triggers
+        nightlyReport: async ({ event, env }) => { if (event.cron === "0 3 * * *") await sendReport(env); },
+      },
+    };
+  }),
+};
+```
+
+```toml
+[triggers]
+crons = ["* * * * *", "0 3 * * *"]
+```
+
+All jobs run concurrently under `ctx.waitUntil`; one failing doesn't stop the others. Failures go to `onError(error, job, context)` (default: logged), and `throwOnError: true` rethrows after everything settles so the invocation shows as failed in the dashboard. The handler resolves to `[{ job, ok, result | error }]`. Pass a plain options object instead of a function when nothing depends on `env`. Notes:
+
+- The cron period is the resolution of recurring schedules: run it every minute if you have minute-level schedules.
+- A tick only enqueues; the tasks run in the queue consumer, under its limits.
+- Cron runs can overlap if a tick is slow, and the recurring tick isn't locked, so a schedule could fire twice. Keep scheduled jobs short (enqueue, don't work) and tasks idempotent (`idempotencyKey`).
+
+### Queues limits
+
+Per Cloudflare's [Queues limits](https://developers.cloudflare.com/queues/platform/limits/) (checked December 2026):
+
+- A consumer invocation has a **15 minute wall-clock** limit. CPU time defaults to **30 s** per invocation and can be raised up to 5 minutes with `limits.cpu_ms` in `wrangler.toml`. A batch shares one invocation, so a task's `timeout` × `max_batch_size` should stay well inside it (Covara processes a batch's messages one after another).
+- Messages are at most **128 KB**: put large inputs in R2 or D1 and enqueue a reference.
+- The task definition's `maxConcurrency` is **not enforced** on Queues. Use `max_concurrency` on the consumer (Cloudflare autoscales up to 250 concurrent invocations when it's unset), or give the task its own queue.
+- Timeouts abort `ctx.signal` and retry the message; see [Timeouts on Queues](../platform/tasks.md#timeouts-on-queues). Retry delays are capped at 12 hours.
+- Cron Triggers also have a 15 minute wall-clock limit per invocation.
+
+```toml
+[limits]
+cpu_ms = 300_000
+
+[[queues.consumers]]
+queue = "tasks"
+max_batch_size = 10
+max_concurrency = 5
+```
+
+### Task progress for clients
+
+Clients poll for status and progress through the opt-in, caller-authorized [task status route](../platform/tasks.md#polling-task-status-from-a-client) (`mountTaskStatusRoutes`). Server-sent progress from a Durable Object isn't provided.
+
+## Uploads to R2
+
+With the R2 binding, a file resource streams [raw-body uploads](../platform/storage.md#raw-body-upload-streaming) (`POST /api/files` with `X-Filename` and the file as the body) straight into R2: `maxFileSize` is enforced on the stream without buffering it. Multipart form uploads are still buffered, so for large files use the raw body, [resumable uploads](../platform/storage.md#resumable-uploads), or presigned URLs (R2 S3 mode).
+
+## Testing against workerd
+
+Covara's CI runs a smoke test in [Miniflare](https://developers.cloudflare.com/workers/testing/miniflare/) (local workerd, real D1 / R2 / Durable Object / Queues bindings): `pnpm test:workers`. It bundles a small app the way wrangler does (`nodejs_compat`, Node builtins external) and covers resource CRUD on D1, cookie sessions in the DO KV, a streaming R2 upload, a Queues task with status polling, and the `scheduled()` handler. See `tests-workers/` in the repository for a working example to copy.
 
 ## Runtime notes
 

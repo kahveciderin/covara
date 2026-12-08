@@ -135,7 +135,7 @@ describe("producer status records + status route", () => {
     expect(await pending.json()).toMatchObject({ id, status: "pending", done: false, progress: null });
 
     const consumer = createQueueConsumer({ kv, registry });
-    await consumer.process(batch([fakeMessage(sent.at(-1) as QueueTaskMessage)]));
+    await consumer.process(batch([fakeMessage(sent[sent.length - 1] as QueueTaskMessage)]));
 
     const done = await app.request(`/tasks/${id}`, { headers: { "x-user": "u1" } });
     const view = await done.json();

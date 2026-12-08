@@ -251,6 +251,62 @@ dead_letter_queue = "tasks-dlq"
 
 The producer maps `delay`/`at` to the queue's `delaySeconds`. DLQ entries produced by the consumer are **not** auto-requeued — replay with `dlq.retry(...)` or use a Cloudflare dead-letter queue binding. See [Workers deployment](../deployment/workers.md).
 
+### Timeouts on Queues
+
+Each task runs under its `timeout` (default 30 s). When it expires the consumer **aborts `ctx.signal`** (the reason is a `TaskTimeoutError`) and fails the attempt, which goes through the normal retry path: `message.retry({ delaySeconds })` while attempts remain, the DLQ after the last one. A `retryOn` you wrote against the old error still matches — the message is still `"Task timeout"`. Pass the signal on so the work actually stops:
+
+```typescript
+handler: async (ctx, input) => {
+  const res = await fetch(input.url, { signal: ctx.signal });
+  for (const row of await res.json()) {
+    if (ctx.signal.aborted) throw ctx.signal.reason;
+    await importRow(row);
+  }
+}
+```
+
+Keep `timeout` well under the platform's limits — see [Queues limits](../deployment/workers.md#queues-limits). `maxConcurrency` on a task definition is **not enforced** by the Queues consumer (it's a KV-worker feature); cap consumer concurrency with `max_concurrency` in `wrangler.toml`, or route the task to its own queue.
+
+### Polling task status from a client
+
+There's no long-lived process on Workers to push progress, so clients poll. Give the producer your KV so a task is visible as `pending` right after enqueue, then mount the opt-in status route:
+
+```typescript
+import { createCloudflareQueueProducer, mountTaskStatusRoutes } from "covara/tasks";
+import { getUser } from "covara";
+
+const producer = createCloudflareQueueProducer(env.TASK_QUEUE, { kv });
+const id = await producer.enqueue(exportTask, { userId: user.id, range });
+
+// GET /api/tasks/:id → { id, name, status, attempt, maxAttempts, progress, result?, error?, done, ... }
+mountTaskStatusRoutes(app, {
+  path: "/api/tasks",
+  kv,
+  taskNames: ["export"],                       // optional allow-list
+  authorize: (c, task) => (task.input as { userId: string }).userId === getUser(c)?.id,
+});
+```
+
+Nothing is exposed by default: `authorize` is required, and a task the request may not read answers `404`, the same as a missing one. The task's input is never echoed back (pass `serialize` to shape the body yourself); `result` is included once the task completed (`includeResult: false` to drop it). Responses are `Cache-Control: no-store`. `createTaskStatusHandler(options)` gives you the bare Hono handler to mount on your own route.
+
+Poll with backoff until `done` is true:
+
+```typescript
+const waitForTask = async (id: string) => {
+  for (let delay = 500; ; delay = Math.min(delay * 1.5, 5000)) {
+    const task = await (await fetch(`/api/tasks/${id}`)).json();
+    if (task.done) return task;
+    await new Promise((r) => setTimeout(r, delay));
+  }
+};
+```
+
+Progress comes from `ctx.reportProgress(percent, message)`. Server-sent progress from a Durable Object is **not** provided; polling is the supported pattern on Workers (on Node you can also read `scheduler.getTask(id)`).
+
+### Recurring tasks on Workers
+
+`scheduleRecurring` / `createRecurringManager(kv).create(...)` store schedules in KV; on Node a poller fires them. On Workers, run the tick from a Cron Trigger with [`createScheduledHandler`](../deployment/workers.md#cron-the-scheduled-handler) — due schedules are enqueued onto your queue and the consumer runs them. The cron's granularity (one minute at best) is the schedule's resolution: an `interval` shorter than the cron period fires once per cron run (`catchup: "all"` enqueues every missed occurrence instead).
+
 ## Resource-trigger hooks
 
 Fire tasks automatically when resources change:

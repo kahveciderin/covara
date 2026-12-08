@@ -46,9 +46,9 @@ const deserializeSchedule = (
 });
 
 export interface RecurringManager {
-  create(
-    task: TaskDefinition,
-    input: unknown,
+  create<TInput>(
+    task: TaskDefinition<TInput, unknown>,
+    input: TInput,
     config: RecurringConfig
   ): Promise<string>;
   pause(scheduleId: string): Promise<void>;
@@ -113,9 +113,9 @@ export const computeMissedOccurrences = (
 };
 
 export const createRecurringManager = (kv: KVAdapter): RecurringManager => ({
-  async create(
-    task: TaskDefinition,
-    input: unknown,
+  async create<TInput>(
+    task: TaskDefinition<TInput, unknown>,
+    input: TInput,
     config: RecurringConfig
   ): Promise<string> {
     const scheduleId = crypto.randomUUID();

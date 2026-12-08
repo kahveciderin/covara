@@ -197,7 +197,7 @@ A file resource exposes the **full resource API** — `GET /` (cursor pagination
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/` | Upload (multipart/form-data) → the created file record (fires create hooks + pushes an `added` subscription event) |
+| `POST` | `/` | Upload (multipart/form-data, or a [raw body](#raw-body-upload-streaming)) → the created file record (fires create hooks + pushes an `added` subscription event) |
 | `GET` | `/upload-url` | Presigned upload URL (S3/R2) → `{ fileId, uploadUrl, expiresAt }` |
 | `POST` | `/:id/confirm` | Confirm a presigned upload completed (content is sniffed; mismatches are rejected) → the file record |
 | `GET` | `/:id/download` | Stream the file (safe headers) or redirect to a presigned URL |
@@ -215,6 +215,27 @@ In the [admin data explorer](../tooling/admin-ui.md), rows of a file resource sh
 ```bash
 curl -X POST http://localhost:3000/api/files -F "file=@photo.jpg"
 ```
+
+### Raw-body upload (streaming)
+
+Send the file as the request body instead of a multipart form, with the filename in `X-Filename` (percent-encoded) or `?filename=`:
+
+```bash
+curl -X POST http://localhost:3000/api/files \
+  -H "Content-Type: image/jpeg" -H "X-Filename: photo.jpg" --data-binary @photo.jpg
+```
+
+```typescript
+await fetch("/api/files", {
+  method: "POST",
+  headers: { "Content-Type": file.type, "X-Filename": encodeURIComponent(file.name) },
+  body: file, // the browser sends Content-Length for a File/Blob
+});
+```
+
+With the **R2 Workers binding** the body is streamed straight into R2 and never held in memory: a declared `Content-Length` over the limit is rejected up front (`413`), the stream is counted on the way through and errors past the cap, and the first bytes are peeked for [content sniffing](#content-sniffing). R2 needs a known length to take a stream, so send `Content-Length` (browsers and `curl --data-binary` do); a chunked body without one is buffered (still capped). Other adapters receive the body buffered and capped. The limit is the smaller of `maxFileSize` and `validation.maxSize`. A multipart upload is always buffered (parsing it needs the whole form), so on Workers prefer the raw body for large files — or [resumable uploads](#resumable-uploads) / a presigned URL for files near the Worker's memory limit.
+
+The building blocks are exported from `covara/storage`: `streamBodyCapped(c, maxBytes, { peekBytes })` (Content-Length precheck + capped stream + sniff head), `createByteLimitStream(maxBytes)` (a counting `TransformStream`), and the optional adapter method `uploadStream(key, stream, { contentLength, ...options })`.
 
 ### Presigned upload (S3/R2)
 
@@ -274,6 +295,7 @@ interface StorageAdapter {
   supportsPresignedUrls(): boolean;
 
   // Optional capabilities (all built-in adapters implement the first two)
+  uploadStream?(key, stream: ReadableStream<Uint8Array>, options?: { contentLength?, ...UploadOptions }): Promise<UploadResult>; // R2 binding: raw-body uploads stream through
   readRange?(key, offset, length): Promise<Buffer>;           // content sniffing on confirm
   list?({ prefix?, cursor?, limit? }): Promise<{ objects, cursor? }>; // orphan sweeper
   multipartLimits?: { minPartSize; maxPartSize; maxParts };
