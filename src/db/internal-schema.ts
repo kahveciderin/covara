@@ -27,7 +27,8 @@ export type InternalTableName =
   | "auth_passkeys"
   | "billing_credit_entries"
   | "billing_credit_balances"
-  | "billing_subscriptions";
+  | "billing_subscriptions"
+  | "covara_billing_events";
 
 export const INTERNAL_TABLE_NAMES: InternalTableName[] = [
   "auth_sessions",
@@ -38,6 +39,7 @@ export const INTERNAL_TABLE_NAMES: InternalTableName[] = [
   "billing_credit_entries",
   "billing_credit_balances",
   "billing_subscriptions",
+  "covara_billing_events",
 ];
 
 export const authSessionsSqlite = sqliteTable(
@@ -186,6 +188,22 @@ export const billingSubscriptionsSqlite = sqliteTable(
   },
   (table) => ({
     customerIdx: sqliteIndex("billing_subscriptions_customer_idx").on(table.customerId),
+  })
+);
+
+// Webhook dedupe (createDrizzleEventDedupeStore): one row per provider event
+// id. `state` is "done" or "processing:<token>" while a delivery holds the
+// lease; `expiresAt` is when the lease (or the done marker) lapses.
+export const billingEventsSqlite = sqliteTable(
+  "covara_billing_events",
+  {
+    id: sqliteText("id").primaryKey(),
+    state: sqliteText("state").notNull(),
+    expiresAt: sqliteInteger("expiresAt", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: sqliteInteger("updatedAt", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => ({
+    expiresIdx: sqliteIndex("covara_billing_events_expires_idx").on(table.expiresAt),
   })
 );
 
@@ -338,6 +356,19 @@ export const billingSubscriptionsPg = pgTable(
   })
 );
 
+export const billingEventsPg = pgTable(
+  "covara_billing_events",
+  {
+    id: pgText("id").primaryKey(),
+    state: pgText("state").notNull(),
+    expiresAt: pgTimestamp("expiresAt", { mode: "date", precision: 3 }).notNull(),
+    updatedAt: pgTimestamp("updatedAt", { mode: "date", precision: 3 }).notNull(),
+  },
+  (table) => ({
+    expiresIdx: pgIndex("covara_billing_events_expires_idx").on(table.expiresAt),
+  })
+);
+
 export const internalSchemaSqlite = {
   authSessions: authSessionsSqlite,
   authAccounts: authAccountsSqlite,
@@ -347,6 +378,7 @@ export const internalSchemaSqlite = {
   billingCreditEntries: billingCreditEntriesSqlite,
   billingCreditBalances: billingCreditBalancesSqlite,
   billingSubscriptions: billingSubscriptionsSqlite,
+  billingEvents: billingEventsSqlite,
 };
 
 export const internalSchemaPg = {
@@ -358,6 +390,7 @@ export const internalSchemaPg = {
   billingCreditEntries: billingCreditEntriesPg,
   billingCreditBalances: billingCreditBalancesPg,
   billingSubscriptions: billingSubscriptionsPg,
+  billingEvents: billingEventsPg,
 };
 
 export const internalSchema = (dialect: "sqlite" | "postgresql") =>
@@ -516,6 +549,10 @@ const BILLING_SUBSCRIPTION_REQUIRED: readonly BillingSubscriptionKey[] = [
   "updatedAt",
 ];
 
+export const BILLING_EVENT_KEYS = ["id", "state", "expiresAt", "updatedAt"] as const;
+export type BillingEventKey = (typeof BILLING_EVENT_KEYS)[number];
+const BILLING_EVENT_REQUIRED: readonly BillingEventKey[] = ["id", "state", "expiresAt"];
+
 type AnyTable = Record<string, unknown>;
 type TableInput = Table | AnyTable;
 
@@ -614,6 +651,7 @@ export interface InternalSchemaInput {
   creditEntries?: InternalTableOverride<CreditEntryKey>;
   creditBalances?: InternalTableOverride<CreditBalanceKey>;
   billingSubscriptions?: InternalTableOverride<BillingSubscriptionKey>;
+  billingEvents?: InternalTableOverride<BillingEventKey>;
   managedExternally?: boolean;
 }
 
@@ -628,6 +666,7 @@ export interface InternalSchemaBundle {
   creditEntries: TableResolver<CreditEntryKey>;
   creditBalances: TableResolver<CreditBalanceKey>;
   billingSubscriptions: TableResolver<BillingSubscriptionKey>;
+  billingEvents: TableResolver<BillingEventKey>;
 }
 
 export const defineInternalSchema = (
@@ -698,6 +737,12 @@ export const defineInternalSchema = (
       builtins.billingSubscriptions as unknown as AnyTable,
       BILLING_SUBSCRIPTION_REQUIRED,
       "billingSubscriptions"
+    ),
+    billingEvents: resolve(
+      input.billingEvents,
+      builtins.billingEvents as unknown as AnyTable,
+      BILLING_EVENT_REQUIRED,
+      "billingEvents"
     ),
   };
 };

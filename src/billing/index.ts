@@ -1,8 +1,9 @@
 import type { Context } from "hono";
-import { getGlobalKV, hasGlobalKV } from "@/kv";
+import { hasGlobalKV } from "@/kv";
 import { getLogger } from "@/server/logger";
 import {
   BillingAdapter,
+  BillingCatalog,
   BillingError,
   BillingEvent,
   BillingSubscription,
@@ -10,8 +11,10 @@ import {
   CreateCheckoutInput,
   CreateCustomerInput,
   PortalSession,
+  PortalSessionOptions,
   ReportUsageInput,
 } from "./types";
+import { createKVEventDedupeStore, type BillingEventDedupeStore } from "./event-dedupe";
 import { createCreditsLedger, CreditsLedger } from "./credits";
 import {
   createKVSubscriptionStore,
@@ -57,9 +60,14 @@ export interface BillingPlan {
   metadata?: Record<string, unknown>;
 }
 
+// Plans fixed at startup, or a source read whenever a plan is needed (e.g.
+// plans an admin edits in your database). Cache inside the function if the
+// source is expensive.
+export type BillingPlanSource = BillingPlan[] | (() => BillingPlan[] | Promise<BillingPlan[]>);
+
 export interface BillingConfig {
   adapter: BillingAdapter;
-  plans?: BillingPlan[];
+  plans?: BillingPlanSource;
   // Defaults to the non-durable KV ledger for back-compat; pass
   // createDrizzleCreditsLedger({ db }) for a durable system of record.
   credits?: CreditsLedger;
@@ -78,13 +86,28 @@ export interface BillingConfig {
   // How long an in-progress delivery blocks duplicates before a crashed
   // handler's claim lapses and a retry may run it. Default 5 minutes.
   webhookLeaseMs?: number;
+  // Webhook dedupe. Default: the global KV when one is configured (else no
+  // dedupe). Pass createDrizzleEventDedupeStore({ db }) for durable dedupe
+  // without a KV, or false to turn it off.
+  dedupe?: BillingEventDedupeStore | false;
+  // How long a processed event id is remembered. Default 24 hours with the KV
+  // default, 7 days with a `dedupe` store (Stripe retries for up to 3 days).
+  webhookDedupeTtlMs?: number;
 }
 
 export interface Billing {
   readonly adapter: BillingAdapter;
   readonly credits: CreditsLedger;
   readonly subscriptions: BillingSubscriptionStore | null;
+  // The adapter's catalog (products, prices, portal configuration). Its calls
+  // reject when the provider adapter has none.
+  readonly catalog: BillingCatalog;
+  // Sync lookup. Throws when the plan source is an async function: use getPlan.
   plan(key: string): BillingPlan | undefined;
+  getPlan(key: string): Promise<BillingPlan | undefined>;
+  listPlans(): Promise<BillingPlan[]>;
+  // Replace the plan source at runtime.
+  setPlans(plans: BillingPlanSource): void;
   createCustomer(input: CreateCustomerInput): ReturnType<BillingAdapter["createCustomer"]>;
   checkout(input: CreateCheckoutInput): Promise<CheckoutSession>;
   checkoutPlan(
@@ -94,7 +117,7 @@ export interface Billing {
   getSubscription(id: string): Promise<BillingSubscription | null>;
   cancelSubscription(id: string, options?: { atPeriodEnd?: boolean }): Promise<BillingSubscription>;
   reportUsage(input: ReportUsageInput): Promise<void>;
-  portal(customerId: string, returnUrl: string): Promise<PortalSession>;
+  portal(customerId: string, returnUrl: string, options?: PortalSessionOptions): Promise<PortalSession>;
   handleWebhook(payload: string, headers: Record<string, string>): Promise<BillingEvent | null>;
   webhookHandler(): (c: Context) => Promise<Response>;
   reconcile(input: { customerId: string } & ReconcileOptions): Promise<BillingReconcileReport>;
@@ -125,21 +148,48 @@ const defaultResolveAccount = (event: BillingEvent): string | undefined => {
   return event.customerId;
 };
 
-const DEDUP_PREFIX = "covara:billing:evt:";
 const DEDUP_TTL_MS = 24 * 60 * 60 * 1000;
+const STORE_DEDUP_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_LEASE_MS = 5 * 60 * 1000;
-const PROCESSING_PREFIX = "processing:";
 
 type EventClaim =
   | { state: "claimed"; complete(): Promise<void>; release(): Promise<void> }
   | { state: "done" }
   | { state: "in_flight" };
 
+const unsupportedCatalog = (provider: BillingAdapter["provider"]): BillingCatalog => {
+  const fail = async (): Promise<never> => {
+    throw new BillingError(`The ${provider} adapter has no catalog API`, provider);
+  };
+  return { createProduct: fail, updateProduct: fail, createPrice: fail, archivePrice: fail };
+};
+
 export const createBilling = (config: BillingConfig): Billing => {
   const adapter = config.adapter;
   const credits = config.credits ?? createCreditsLedger();
-  const plansByKey = new Map((config.plans ?? []).map((p) => [p.key, p]));
-  const plansByPrice = new Map((config.plans ?? []).map((p) => [p.priceId, p]));
+  let planSource: BillingPlanSource = config.plans ?? [];
+  // Index cache for array sources (and the last array a function returned).
+  let indexed: { list: BillingPlan[]; byKey: Map<string, BillingPlan>; byPrice: Map<string, BillingPlan> } | null =
+    null;
+  const index = (list: BillingPlan[]) => {
+    if (indexed?.list === list) return indexed;
+    indexed = {
+      list,
+      byKey: new Map(list.map((p) => [p.key, p])),
+      byPrice: new Map(list.map((p) => [p.priceId, p])),
+    };
+    return indexed;
+  };
+  const loadPlans = async () => index(typeof planSource === "function" ? await planSource() : planSource);
+  const loadPlansSync = () => {
+    if (typeof planSource !== "function") return index(planSource);
+    const result = planSource();
+    if (result instanceof Promise || typeof (result as { then?: unknown }).then === "function") {
+      void Promise.resolve(result).catch(() => undefined);
+      throw new Error("billing.plan() can't read an async plan source; use await billing.getPlan(key)");
+    }
+    return index(result as BillingPlan[]);
+  };
   const resolveAccount = config.resolveAccount ?? defaultResolveAccount;
   const autoGrant = config.autoGrantCredits !== false;
   const leaseMs = config.webhookLeaseMs ?? DEFAULT_LEASE_MS;
@@ -153,9 +203,9 @@ export const createBilling = (config: BillingConfig): Billing => {
     return kvStore;
   };
 
-  const enrich = (event: BillingEvent): BillingEvent => {
+  const enrich = async (event: BillingEvent): Promise<BillingEvent> => {
     const priceId = event.subscription?.priceId ?? (event.metadata?.priceId as string | undefined);
-    const plan = priceId ? plansByPrice.get(priceId) : undefined;
+    const plan = priceId ? (await loadPlans()).byPrice.get(priceId) : undefined;
     if (plan) {
       event.planKey = plan.key;
       event.creditsToGrant = plan.credits;
@@ -167,29 +217,27 @@ export const createBilling = (config: BillingConfig): Billing => {
   // runs it holds a lease so concurrent duplicates back off (409) instead of
   // running twice; a failure releases the claim so the provider's retry is
   // processed rather than swallowed.
-  const claimEvent = async (eventId: string, attempt = 0): Promise<EventClaim> => {
+  let kvDedupe: BillingEventDedupeStore | null = null;
+  const resolveDedupe = (): BillingEventDedupeStore | null => {
+    if (config.dedupe === false) return null;
+    if (config.dedupe) return config.dedupe;
+    if (!hasGlobalKV()) return null;
+    kvDedupe ??= createKVEventDedupeStore();
+    return kvDedupe;
+  };
+  const dedupeTtl = config.webhookDedupeTtlMs ?? (config.dedupe ? STORE_DEDUP_TTL_MS : DEDUP_TTL_MS);
+
+  const claimEvent = async (eventId: string): Promise<EventClaim> => {
     const noop = async (): Promise<void> => {};
-    if (!eventId || !hasGlobalKV()) return { state: "claimed", complete: noop, release: noop };
-    const kv = getGlobalKV();
-    const key = `${DEDUP_PREFIX}${eventId}`;
-    const token = `${PROCESSING_PREFIX}${crypto.randomUUID()}`;
-    await kv.set(key, token, { nx: true, px: leaseMs });
-    const current = await kv.get(key);
-    if (current === token) {
-      return {
-        state: "claimed",
-        complete: async () => {
-          await kv.set(key, "done", { px: DEDUP_TTL_MS });
-        },
-        release: async () => {
-          if ((await kv.get(key)) === token) await kv.del(key);
-        },
-      };
-    }
-    if (current === null) {
-      return attempt < 3 ? claimEvent(eventId, attempt + 1) : { state: "in_flight" };
-    }
-    return current.startsWith(PROCESSING_PREFIX) ? { state: "in_flight" } : { state: "done" };
+    const store = resolveDedupe();
+    if (!eventId || !store) return { state: "claimed", complete: noop, release: noop };
+    const result = await store.claim(eventId, leaseMs);
+    if (result.state !== "claimed") return result;
+    return {
+      state: "claimed",
+      complete: () => store.complete(eventId, result.token, dedupeTtl),
+      release: () => store.release(eventId, result.token),
+    };
   };
 
   const persistSubscription = async (event: BillingEvent): Promise<void> => {
@@ -210,7 +258,7 @@ export const createBilling = (config: BillingConfig): Billing => {
   // observe both identically. Local state is written last: if a hook throws,
   // the next delivery or reconcile run still sees the drift and retries.
   const processEvent = async (event: BillingEvent): Promise<void> => {
-    enrich(event);
+    await enrich(event);
 
     if (
       autoGrant &&
@@ -279,11 +327,18 @@ export const createBilling = (config: BillingConfig): Billing => {
     get subscriptions() {
       return resolveStore();
     },
-    plan: (key) => plansByKey.get(key),
+    catalog: adapter.catalog ?? unsupportedCatalog(adapter.provider),
+    plan: (key) => loadPlansSync().byKey.get(key),
+    getPlan: async (key) => (await loadPlans()).byKey.get(key),
+    listPlans: async () => [...(await loadPlans()).list],
+    setPlans: (plans) => {
+      planSource = plans;
+      indexed = null;
+    },
     createCustomer: (input) => adapter.createCustomer(input),
     checkout: (input) => adapter.createCheckout(input),
-    checkoutPlan: (planKey, opts) => {
-      const plan = plansByKey.get(planKey);
+    checkoutPlan: async (planKey, opts) => {
+      const plan = (await loadPlans()).byKey.get(planKey);
       if (!plan) throw new Error(`Unknown billing plan: ${planKey}`);
       const mode = opts.mode ?? (plan.type === "one_time" ? "payment" : "subscription");
       return adapter.createCheckout({
@@ -295,11 +350,13 @@ export const createBilling = (config: BillingConfig): Billing => {
     getSubscription: (id) => adapter.getSubscription(id),
     cancelSubscription: (id, options) => adapter.cancelSubscription(id, options),
     reportUsage: (input) => adapter.reportUsage(input),
-    portal: (customerId, returnUrl) => {
+    portal: (customerId, returnUrl, options) => {
       if (!adapter.createPortalSession) {
         throw new Error(`${adapter.provider} does not support a billing portal`);
       }
-      return adapter.createPortalSession(customerId, returnUrl);
+      return options
+        ? adapter.createPortalSession(customerId, returnUrl, options)
+        : adapter.createPortalSession(customerId, returnUrl);
     },
     handleWebhook,
     webhookHandler() {
@@ -337,6 +394,7 @@ export const createBilling = (config: BillingConfig): Billing => {
 export * from "./types";
 export * from "./credits";
 export * from "./subscription-store";
+export * from "./event-dedupe";
 export * from "./reconcile";
 export * from "./reconcile-task";
 export * from "./stripe";

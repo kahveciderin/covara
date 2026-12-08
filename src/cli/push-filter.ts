@@ -9,6 +9,7 @@ export const COVARA_INTERNAL_TABLES = [
   "billing_credit_entries",
   "billing_credit_balances",
   "billing_subscriptions",
+  "covara_billing_events",
 ] as const;
 
 const BUNDLE_KEYS = [
@@ -20,6 +21,7 @@ const BUNDLE_KEYS = [
   "creditEntries",
   "creditBalances",
   "billingSubscriptions",
+  "billingEvents",
 ] as const;
 
 const tableName = (value: unknown): string | undefined => {

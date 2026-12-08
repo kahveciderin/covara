@@ -313,10 +313,13 @@ export class PolarBillingAdapter implements BillingAdapter {
     // is recorded under the conventional `units` metadata key. Assumption: the
     // ingestion endpoint is POST /v1/events/ingest with an `events` array of
     // { name, metadata } objects (Polar's Standard event ingest shape).
+    const name = input.eventName ?? input.subscriptionItemId;
+    if (!name) throw new BillingError("Polar reportUsage needs eventName (or subscriptionItemId)", "polar");
     const event: Record<string, unknown> = {
-      name: input.subscriptionItemId,
+      name,
       metadata: { units: input.quantity },
     };
+    if (input.customerId) event.customer_id = input.customerId;
     if (input.timestamp) {
       event.timestamp = input.timestamp.toISOString();
     }

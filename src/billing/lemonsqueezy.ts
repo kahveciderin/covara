@@ -314,6 +314,9 @@ export class LemonSqueezyBillingAdapter implements BillingAdapter {
   }
 
   async reportUsage(input: ReportUsageInput): Promise<void> {
+    if (!input.subscriptionItemId) {
+      throw new BillingError("Lemon Squeezy reportUsage needs subscriptionItemId", "lemonsqueezy");
+    }
     const body = {
       data: {
         type: "usage-records",

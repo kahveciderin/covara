@@ -15,6 +15,9 @@ export interface BillingRouterOptions {
   // Guard for the admin `POST /reconcile` endpoint. The route is only mounted
   // when this is provided; return true to allow the caller (e.g. admins only).
   authorizeReconcile?: (c: Context) => boolean | Promise<boolean>;
+  // Portal configuration for `POST /portal` (e.g. the id returned by
+  // billing.catalog.configurePortal). Default: the provider account's default.
+  getPortalConfigurationId?: (c: Context) => string | undefined | Promise<string | undefined>;
 }
 
 interface CheckoutBody {
@@ -93,7 +96,12 @@ export const createBillingRouter = (
     const customerId = options.getCustomerId ? await options.getCustomerId(c) : undefined;
     if (!customerId) return c.json({ error: "No customer for user" }, 400);
     const { returnUrl } = (await c.req.json()) as { returnUrl: string };
-    const session = await billing.portal(customerId, returnUrl);
+    const configurationId = options.getPortalConfigurationId
+      ? await options.getPortalConfigurationId(c)
+      : undefined;
+    const session = configurationId
+      ? await billing.portal(customerId, returnUrl, { configurationId })
+      : await billing.portal(customerId, returnUrl);
     return c.json(session);
   });
 

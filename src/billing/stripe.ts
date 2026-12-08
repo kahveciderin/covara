@@ -1,6 +1,16 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   BillingAdapter,
+  BillingCatalog,
+  BillingInterval,
+  BillingPrice,
+  BillingProduct,
+  ConfigurePortalInput,
+  CreatePriceInput,
+  CreateProductInput,
+  CreateWebhookEndpointInput,
+  PortalSessionOptions,
+  UpdateProductInput,
   BillingCustomer,
   BillingError,
   BillingEvent,
@@ -19,8 +29,21 @@ import { clampPageSize, collectAllPages } from "./pagination";
 
 export interface StripeAdapterConfig {
   apiKey: string;
+  // Sent as `Stripe-Version`. Unset means the account's default version. Pin
+  // it (e.g. STRIPE_RECOMMENDED_API_VERSION) so a new account's default can't
+  // change response shapes under you; pin the webhook endpoint to the same.
   apiVersion?: string;
+  // API base, e.g. "http://localhost:12111/v1" for stripe-mock. Default
+  // "https://api.stripe.com/v1".
+  baseUrl?: string;
 }
+
+// The Stripe API versions the adapter's parsing is tested against. Responses
+// and webhook payloads in either shape (pre-basil fields on the subscription
+// and invoice, or basil's on subscription items and `invoice.parent`) map to
+// the same BillingSubscription/BillingEvent.
+export const STRIPE_TESTED_API_VERSIONS = ["2025-02-24.acacia", "2025-03-31.basil"] as const;
+export const STRIPE_RECOMMENDED_API_VERSION = "2025-03-31.basil";
 
 const STRIPE_API_BASE = "https://api.stripe.com/v1";
 const MAX_SIGNATURE_AGE_SECONDS = 5 * 60;
@@ -74,12 +97,43 @@ interface StripeSubscription {
   id: string;
   customer: string;
   status: string;
+  livemode?: boolean;
   cancel_at_period_end?: boolean;
+  // Removed from the subscription in 2025-03-31.basil (moved to items).
   current_period_start?: number;
   current_period_end?: number;
   trial_end?: number | null;
   metadata?: Record<string, string>;
-  items?: { data?: Array<{ id?: string; quantity?: number; price?: { id?: string; product?: string } }> };
+  items?: {
+    data?: Array<{
+      id?: string;
+      quantity?: number;
+      current_period_start?: number;
+      current_period_end?: number;
+      price?: { id?: string; product?: string };
+    }>;
+  };
+}
+
+interface StripeProduct {
+  id: string;
+  name: string;
+  description?: string | null;
+  active: boolean;
+  metadata?: Record<string, string>;
+  livemode?: boolean;
+}
+
+interface StripePrice {
+  id: string;
+  product: string | { id: string };
+  active: boolean;
+  currency: string;
+  unit_amount?: number | null;
+  recurring?: { interval?: string; interval_count?: number } | null;
+  lookup_key?: string | null;
+  metadata?: Record<string, string>;
+  livemode?: boolean;
 }
 
 interface StripeList<T> {
@@ -94,19 +148,63 @@ interface StripeInvoice {
   amount_due?: number;
   total?: number;
   currency?: string;
-  subscription?: string;
+  livemode?: boolean;
+  // Removed in 2025-03-31.basil: see parent.subscription_details.
+  subscription?: string | { id?: string } | null;
+  // Pre-basil location of the subscription's metadata snapshot.
+  subscription_details?: { metadata?: Record<string, string> | null } | null;
+  parent?: {
+    subscription_details?: { subscription?: string | { id?: string } | null; metadata?: Record<string, string> | null } | null;
+  } | null;
   metadata?: Record<string, string>;
-  lines?: { data?: Array<{ price?: { id?: string } }> };
+  lines?: {
+    data?: Array<{
+      // Pre-basil.
+      price?: { id?: string; product?: string } | null;
+      // basil+.
+      pricing?: { price_details?: { price?: string | { id?: string }; product?: string } | null } | null;
+      parent?: { subscription_item_details?: { subscription?: string | null } | null } | null;
+    }>;
+  };
 }
 
 interface StripeCheckoutSessionObject {
   id?: string;
   customer?: string;
-  subscription?: string | StripeSubscription;
+  subscription?: string | StripeSubscription | null;
   metadata?: Record<string, string>;
   amount_total?: number;
   currency?: string;
+  livemode?: boolean;
 }
+
+const idOf = (value: string | { id?: string } | null | undefined): string | undefined =>
+  typeof value === "string" ? value : (value?.id ?? undefined);
+
+const mapProduct = (product: StripeProduct): BillingProduct => ({
+  id: product.id,
+  name: product.name,
+  description: product.description ?? undefined,
+  active: product.active,
+  metadata: product.metadata,
+  livemode: product.livemode,
+});
+
+const mapPrice = (price: StripePrice): BillingPrice => {
+  const out: BillingPrice = {
+    id: price.id,
+    productId: typeof price.product === "string" ? price.product : price.product.id,
+    active: price.active,
+    currency: price.currency,
+    unitAmount: price.unit_amount ?? 0,
+    metadata: price.metadata,
+    livemode: price.livemode,
+  };
+  if (price.recurring?.interval) out.interval = price.recurring.interval as BillingInterval;
+  if (price.recurring?.interval_count) out.intervalCount = price.recurring.interval_count;
+  if (price.lookup_key) out.lookupKey = price.lookup_key;
+  return out;
+};
 
 const mapStatus = (status: string): SubscriptionStatus => {
   if (status === "incomplete_expired") return "expired";
@@ -128,20 +226,24 @@ const toDate = (seconds?: number | null): Date | undefined =>
 
 const mapSubscription = (sub: StripeSubscription): BillingSubscription => {
   const firstItem = sub.items?.data?.[0];
-  return {
+  const out: BillingSubscription = {
     id: sub.id,
     customerId: sub.customer,
     status: mapStatus(sub.status),
     priceId: firstItem?.price?.id,
-    productId: firstItem?.price?.product,
+    productId: idOf(firstItem?.price?.product),
     quantity: firstItem?.quantity,
-    currentPeriodStart: toDate(sub.current_period_start),
-    currentPeriodEnd: toDate(sub.current_period_end),
+    // Pre-basil versions carry the period on the subscription; basil+ only on
+    // its items.
+    currentPeriodStart: toDate(sub.current_period_start ?? firstItem?.current_period_start),
+    currentPeriodEnd: toDate(sub.current_period_end ?? firstItem?.current_period_end),
     cancelAtPeriodEnd: sub.cancel_at_period_end,
     trialEndsAt: toDate(sub.trial_end),
     metadata: sub.metadata,
     provider: "stripe",
   };
+  if (typeof sub.livemode === "boolean") out.livemode = sub.livemode;
+  return out;
 };
 
 const mapCustomer = (customer: StripeCustomer): BillingCustomer => ({
@@ -174,12 +276,25 @@ const mapEventType = (type: string): BillingEventType => {
 
 export class StripeBillingAdapter implements BillingAdapter {
   readonly provider = "stripe" as const;
+  readonly catalog: BillingCatalog;
   private apiKey: string;
   private apiVersion?: string;
+  private baseUrl: string;
 
   constructor(config: StripeAdapterConfig) {
     this.apiKey = config.apiKey;
     this.apiVersion = config.apiVersion;
+    this.baseUrl = (config.baseUrl ?? STRIPE_API_BASE).replace(/\/$/, "");
+    this.catalog = {
+      createProduct: (input) => this.createProduct(input),
+      updateProduct: (id, input) => this.updateProduct(id, input),
+      listProducts: (options) => this.listProducts(options),
+      createPrice: (input) => this.createPrice(input),
+      archivePrice: (id) => this.archivePrice(id),
+      listPrices: (productId, options) => this.listPrices(productId, options),
+      configurePortal: (input) => this.configurePortal(input),
+      createWebhookEndpoint: (input) => this.createWebhookEndpoint(input),
+    };
   }
 
   private async request<T>(
@@ -199,7 +314,7 @@ export class StripeBillingAdapter implements BillingAdapter {
       headers["Content-Type"] = "application/x-www-form-urlencoded";
       payload = encodeForm(body);
     }
-    const response = await fetch(`${STRIPE_API_BASE}${path}`, {
+    const response = await fetch(`${this.baseUrl}${path}`, {
       method,
       headers,
       body: payload,
@@ -250,9 +365,20 @@ export class StripeBillingAdapter implements BillingAdapter {
     else if (input.customerEmail) body.customer_email = input.customerEmail;
     const metadata = metadataToForm(input.metadata);
     if (metadata) body.metadata = metadata;
-    if (input.mode === "subscription" && input.trialDays !== undefined) {
-      body.subscription_data = { trial_period_days: input.trialDays };
+    if (input.mode === "subscription") {
+      // Session metadata stays on the session; copy it to the subscription so
+      // customer.subscription.* events can resolve the account too.
+      const subscriptionData: FormObject = {};
+      if (metadata) subscriptionData.metadata = metadata;
+      if (input.trialDays !== undefined) subscriptionData.trial_period_days = input.trialDays;
+      if (Object.keys(subscriptionData).length > 0) body.subscription_data = subscriptionData;
+    } else if (metadata) {
+      body.payment_intent_data = { metadata };
     }
+    if (input.paymentMethodCollection) body.payment_method_collection = input.paymentMethodCollection;
+    if (input.allowPromotionCodes !== undefined) body.allow_promotion_codes = input.allowPromotionCodes;
+    if (input.locale) body.locale = input.locale;
+    if (input.clientReferenceId) body.client_reference_id = input.clientReferenceId;
     const session = (await this.request<{ id: string; url: string }>(
       "POST",
       "/checkout/sessions",
@@ -338,6 +464,23 @@ export class StripeBillingAdapter implements BillingAdapter {
   }
 
   async reportUsage(input: ReportUsageInput): Promise<void> {
+    if (input.eventName) {
+      // Billing Meters: the only usage API from 2025-03-31.basil on.
+      if (!input.customerId) {
+        throw new BillingError("Stripe meter usage needs customerId", "stripe");
+      }
+      const body: FormObject = {
+        event_name: input.eventName,
+        payload: { stripe_customer_id: input.customerId, value: String(input.quantity) },
+      };
+      if (input.identifier) body.identifier = input.identifier;
+      if (input.timestamp) body.timestamp = Math.floor(input.timestamp.getTime() / 1000);
+      await this.request("POST", "/billing/meter_events", body);
+      return;
+    }
+    if (!input.subscriptionItemId) {
+      throw new BillingError("Stripe reportUsage needs eventName (meters) or subscriptionItemId", "stripe");
+    }
     const body: FormObject = {
       quantity: input.quantity,
       action: input.action ?? "increment",
@@ -352,12 +495,139 @@ export class StripeBillingAdapter implements BillingAdapter {
     );
   }
 
-  async createPortalSession(customerId: string, returnUrl: string): Promise<PortalSession> {
-    const session = (await this.request<{ url: string }>("POST", "/billing_portal/sessions", {
-      customer: customerId,
-      return_url: returnUrl,
-    }))!;
+  async createPortalSession(
+    customerId: string,
+    returnUrl: string,
+    options?: PortalSessionOptions
+  ): Promise<PortalSession> {
+    const body: FormObject = { customer: customerId, return_url: returnUrl };
+    if (options?.configurationId) body.configuration = options.configurationId;
+    const session = (await this.request<{ url: string }>("POST", "/billing_portal/sessions", body))!;
     return { url: session.url };
+  }
+
+  // ---- Catalog ----
+
+  private async createProduct(input: CreateProductInput): Promise<BillingProduct> {
+    const body: FormObject = { name: input.name };
+    if (input.description !== undefined) body.description = input.description;
+    const metadata = metadataToForm(input.metadata);
+    if (metadata) body.metadata = metadata;
+    return mapProduct((await this.request<StripeProduct>("POST", "/products", body))!);
+  }
+
+  private async updateProduct(id: string, input: UpdateProductInput): Promise<BillingProduct> {
+    const body: FormObject = {};
+    if (input.name !== undefined) body.name = input.name;
+    if (input.description !== undefined) body.description = input.description;
+    if (input.active !== undefined) body.active = input.active;
+    const metadata = metadataToForm(input.metadata);
+    if (metadata) body.metadata = metadata;
+    return mapProduct(
+      (await this.request<StripeProduct>("POST", `/products/${encodeURIComponent(id)}`, body))!
+    );
+  }
+
+  private async listAll<T extends { id: string }>(basePath: string): Promise<T[]> {
+    const out: T[] = [];
+    let cursor: string | undefined;
+    const sep = basePath.includes("?") ? "&" : "?";
+    for (;;) {
+      let path = `${basePath}${sep}limit=100`;
+      if (cursor) path += `&starting_after=${encodeURIComponent(cursor)}`;
+      const list = (await this.request<StripeList<T>>("GET", path))!;
+      const data = list.data ?? [];
+      out.push(...data);
+      const last = data[data.length - 1];
+      if (!list.has_more || !last) return out;
+      cursor = last.id;
+    }
+  }
+
+  private async listProducts(options?: { active?: boolean }): Promise<BillingProduct[]> {
+    const filter = options?.active === undefined ? "" : `?active=${options.active}`;
+    return (await this.listAll<StripeProduct>(`/products${filter}`)).map(mapProduct);
+  }
+
+  private async createPrice(input: CreatePriceInput): Promise<BillingPrice> {
+    const body: FormObject = {
+      product: input.productId,
+      currency: input.currency.toLowerCase(),
+      unit_amount: input.unitAmount,
+    };
+    if (input.interval) {
+      const recurring: FormObject = { interval: input.interval };
+      if (input.intervalCount !== undefined) recurring.interval_count = input.intervalCount;
+      body.recurring = recurring;
+    }
+    if (input.lookupKey) body.lookup_key = input.lookupKey;
+    if (input.transferLookupKey) body.transfer_lookup_key = true;
+    if (input.nickname) body.nickname = input.nickname;
+    const metadata = metadataToForm(input.metadata);
+    if (metadata) body.metadata = metadata;
+    return mapPrice((await this.request<StripePrice>("POST", "/prices", body))!);
+  }
+
+  private async archivePrice(id: string): Promise<void> {
+    await this.request("POST", `/prices/${encodeURIComponent(id)}`, { active: false });
+  }
+
+  private async listPrices(productId: string, options?: { active?: boolean }): Promise<BillingPrice[]> {
+    let path = `/prices?product=${encodeURIComponent(productId)}`;
+    if (options?.active !== undefined) path += `&active=${options.active}`;
+    return (await this.listAll<StripePrice>(path)).map(mapPrice);
+  }
+
+  private async configurePortal(input: ConfigurePortalInput): Promise<{ id: string }> {
+    const products = input.products ?? [];
+    const allowSwitch = input.allowSwitch ?? products.length > 0;
+    const subscriptionUpdate: FormObject = { enabled: allowSwitch };
+    if (allowSwitch) {
+      subscriptionUpdate.default_allowed_updates =
+        input.allowQuantityUpdate === false ? ["price"] : ["price", "quantity"];
+      subscriptionUpdate.products = products.map((p) => ({ product: p.productId, prices: p.priceIds }));
+      if (input.prorationBehavior) subscriptionUpdate.proration_behavior = input.prorationBehavior;
+    }
+    const allowCancel = input.allowCancel ?? true;
+    const subscriptionCancel: FormObject = { enabled: allowCancel };
+    if (allowCancel) subscriptionCancel.mode = input.cancelMode ?? "at_period_end";
+    const body: FormObject = {
+      features: {
+        invoice_history: { enabled: input.invoiceHistory ?? true },
+        payment_method_update: { enabled: input.paymentMethodUpdate ?? true },
+        subscription_cancel: subscriptionCancel,
+        subscription_update: subscriptionUpdate,
+      },
+    };
+    const profile: FormObject = {};
+    if (input.headline !== undefined) profile.headline = input.headline;
+    if (input.privacyPolicyUrl !== undefined) profile.privacy_policy_url = input.privacyPolicyUrl;
+    if (input.termsOfServiceUrl !== undefined) profile.terms_of_service_url = input.termsOfServiceUrl;
+    if (Object.keys(profile).length > 0) body.business_profile = profile;
+    if (input.returnUrl) body.default_return_url = input.returnUrl;
+    const metadata = metadataToForm(input.metadata);
+    if (metadata) body.metadata = metadata;
+    const path = input.id
+      ? `/billing_portal/configurations/${encodeURIComponent(input.id)}`
+      : "/billing_portal/configurations";
+    const config = (await this.request<{ id: string }>("POST", path, body))!;
+    return { id: config.id };
+  }
+
+  private async createWebhookEndpoint(
+    input: CreateWebhookEndpointInput
+  ): Promise<{ id: string; secret: string }> {
+    const body: FormObject = { url: input.url, enabled_events: input.events };
+    if (input.apiVersion) body.api_version = input.apiVersion;
+    if (input.description) body.description = input.description;
+    const metadata = metadataToForm(input.metadata);
+    if (metadata) body.metadata = metadata;
+    const endpoint = (await this.request<{ id: string; secret: string }>(
+      "POST",
+      "/webhook_endpoints",
+      body
+    ))!;
+    return { id: endpoint.id, secret: endpoint.secret };
   }
 
   verifyWebhook(payload: string, headers: Record<string, string>, secret: string): boolean {
@@ -398,6 +668,7 @@ export class StripeBillingAdapter implements BillingAdapter {
     let parsed: {
       id?: string;
       type?: string;
+      livemode?: boolean;
       data?: { object?: unknown };
     };
     try {
@@ -416,12 +687,14 @@ export class StripeBillingAdapter implements BillingAdapter {
       provider: "stripe",
       raw: parsed,
     };
+    if (typeof parsed.livemode === "boolean") event.livemode = parsed.livemode;
 
     if (!object) return event;
 
     if (parsed.type.startsWith("customer.subscription.")) {
       const sub = object as unknown as StripeSubscription;
       event.subscription = mapSubscription(sub);
+      event.subscriptionId = sub.id;
       event.customerId = sub.customer;
       event.metadata = sub.metadata;
     } else if (parsed.type.startsWith("invoice.")) {
@@ -430,16 +703,35 @@ export class StripeBillingAdapter implements BillingAdapter {
       event.amount = invoice.amount_paid ?? invoice.total ?? invoice.amount_due;
       event.currency = invoice.currency;
       event.metadata = invoice.metadata;
-      const priceId = invoice.lines?.data?.[0]?.price?.id;
+      const line = invoice.lines?.data?.[0];
+      // Pre-basil: invoice.subscription and line.price; basil+:
+      // invoice.parent.subscription_details and line.pricing.price_details.
+      const subscriptionId =
+        idOf(invoice.subscription) ??
+        idOf(invoice.parent?.subscription_details?.subscription) ??
+        line?.parent?.subscription_item_details?.subscription ??
+        undefined;
+      if (subscriptionId) event.subscriptionId = subscriptionId;
+      // An invoice's own metadata is usually empty; fall back to the
+      // subscription's metadata snapshot so the account resolves the same way
+      // as for the subscription's own events.
+      const subMetadata =
+        invoice.parent?.subscription_details?.metadata ?? invoice.subscription_details?.metadata ?? undefined;
+      const hasOwn = invoice.metadata && Object.keys(invoice.metadata).length > 0;
+      if (!hasOwn && subMetadata && Object.keys(subMetadata).length > 0) {
+        event.metadata = subMetadata;
+      }
+      const priceId = line?.price?.id ?? idOf(line?.pricing?.price_details?.price);
       if (priceId) {
         event.subscription = {
-          id: typeof invoice.subscription === "string" ? invoice.subscription : "",
+          id: subscriptionId ?? "",
           customerId: invoice.customer ?? "",
           status: "active",
           priceId,
-          metadata: invoice.metadata,
+          metadata: event.metadata,
           provider: "stripe",
         };
+        if (typeof invoice.livemode === "boolean") event.subscription.livemode = invoice.livemode;
       }
     } else if (parsed.type === "checkout.session.completed") {
       const session = object as unknown as StripeCheckoutSessionObject;
@@ -447,6 +739,8 @@ export class StripeBillingAdapter implements BillingAdapter {
       event.amount = session.amount_total;
       event.currency = session.currency;
       event.metadata = session.metadata;
+      const subscriptionId = idOf(session.subscription);
+      if (subscriptionId) event.subscriptionId = subscriptionId;
       if (session.subscription && typeof session.subscription === "object") {
         event.subscription = mapSubscription(session.subscription);
       }

@@ -165,6 +165,15 @@ const sqliteDDLByTable: Record<InternalTableName, string[]> = {
   )`,
     `CREATE INDEX IF NOT EXISTS billing_subscriptions_customer_idx ON billing_subscriptions (customerId)`,
   ],
+  covara_billing_events: [
+    `CREATE TABLE IF NOT EXISTS covara_billing_events (
+    id TEXT PRIMARY KEY NOT NULL,
+    state TEXT NOT NULL,
+    expiresAt INTEGER NOT NULL,
+    updatedAt INTEGER NOT NULL
+  )`,
+    `CREATE INDEX IF NOT EXISTS covara_billing_events_expires_idx ON covara_billing_events (expiresAt)`,
+  ],
 };
 
 const postgresDDLByTable: Record<InternalTableName, string[]> = {
@@ -280,6 +289,15 @@ const postgresDDLByTable: Record<InternalTableName, string[]> = {
   )`,
     `CREATE INDEX IF NOT EXISTS billing_subscriptions_customer_idx ON billing_subscriptions ("customerId")`,
   ],
+  covara_billing_events: [
+    `CREATE TABLE IF NOT EXISTS covara_billing_events (
+    "id" TEXT PRIMARY KEY NOT NULL,
+    "state" TEXT NOT NULL,
+    "expiresAt" TIMESTAMP(3) NOT NULL,
+    "updatedAt" TIMESTAMP(3) NOT NULL
+  )`,
+    `CREATE INDEX IF NOT EXISTS covara_billing_events_expires_idx ON covara_billing_events ("expiresAt")`,
+  ],
 };
 
 interface DrizzleColumn {
@@ -371,6 +389,9 @@ const overrideIndexDDL = (
   }
   if (canonical === "billing_subscriptions") {
     return [`CREATE INDEX IF NOT EXISTS ${tableName}_customer_idx ON ${on("customerId")}`];
+  }
+  if (canonical === "covara_billing_events") {
+    return [`CREATE INDEX IF NOT EXISTS ${tableName}_expires_idx ON ${on("expiresAt")}`];
   }
   return [];
 };
@@ -474,6 +495,7 @@ export const migrateInternal = async (
         getTableName(schema.creditEntries.table as never),
         getTableName(schema.creditBalances.table as never),
         getTableName(schema.billingSubscriptions.table as never),
+        getTableName(schema.billingEvents.table as never),
       ],
       statements: 0,
       skipped: true,
@@ -557,6 +579,12 @@ export const migrateInternal = async (
       builtin: builtins.billingSubscriptions,
       canonical: "billing_subscriptions",
       label: "billingSubscriptions",
+    },
+    {
+      resolver: schema.billingEvents,
+      builtin: builtins.billingEvents,
+      canonical: "covara_billing_events",
+      label: "billingEvents",
     },
   ];
 

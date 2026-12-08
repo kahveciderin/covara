@@ -31,6 +31,9 @@ export interface BillingSubscription {
   cancelAtPeriodEnd?: boolean;
   trialEndsAt?: Date;
   metadata?: Record<string, unknown>;
+  // Whether the provider object is live (true) or test/sandbox (false), where
+  // the provider reports it (Stripe's `livemode`).
+  livemode?: boolean;
   provider: BillingProviderName;
 }
 
@@ -64,6 +67,21 @@ export interface CreateCheckoutInput {
   metadata?: Record<string, unknown>;
   // Quantity-less usage-based subscriptions, free trials, etc.
   trialDays?: number;
+  // "if_required" lets a subscription (typically a free trial) start without a
+  // payment method. Stripe: `payment_method_collection`.
+  paymentMethodCollection?: "always" | "if_required";
+  // Show the promotion code field on the hosted checkout page.
+  allowPromotionCodes?: boolean;
+  // Hosted checkout language, e.g. "auto", "en", "tr".
+  locale?: string;
+  // Your own reference for the session (Stripe: `client_reference_id`).
+  clientReferenceId?: string;
+}
+
+export interface PortalSessionOptions {
+  // A provider portal configuration id (Stripe: `bpc_…`, from
+  // `catalog.configurePortal`). Omit to use the account default.
+  configurationId?: string;
 }
 
 export interface CreateCustomerInput {
@@ -74,10 +92,18 @@ export interface CreateCustomerInput {
 
 export interface ReportUsageInput {
   // Provider-specific usage handle (subscription item id, meter id, etc.).
-  subscriptionItemId: string;
+  // Required unless the adapter reports to a meter (`eventName`).
+  subscriptionItemId?: string;
   quantity: number;
   timestamp?: Date;
   action?: "increment" | "set";
+  // Meter-based usage (Stripe Billing Meters, the only usage API on Stripe
+  // API versions from 2025-03-31.basil): the meter's event name and the
+  // provider customer the usage belongs to.
+  eventName?: string;
+  customerId?: string;
+  // Idempotency key for the usage event (Stripe: meter event `identifier`).
+  identifier?: string;
 }
 
 export type BillingEventType =
@@ -95,6 +121,12 @@ export interface BillingEvent {
   provider: BillingProviderName;
   customerId?: string;
   subscription?: BillingSubscription;
+  // The provider subscription id the event refers to, when known, even if the
+  // payload doesn't carry the full subscription (e.g. a checkout session or an
+  // invoice).
+  subscriptionId?: string;
+  // Live (true) or test/sandbox (false) event, where the provider reports it.
+  livemode?: boolean;
   // Friendly plan key resolved from configured plans (set by the facade), when
   // the event references a known price id.
   planKey?: string;
@@ -120,8 +152,117 @@ export interface ListSubscriptionsPageOptions {
   limit?: number;
 }
 
+export type BillingInterval = "day" | "week" | "month" | "year";
+
+export interface BillingProduct {
+  id: string;
+  name: string;
+  description?: string;
+  active: boolean;
+  metadata?: Record<string, unknown>;
+  livemode?: boolean;
+}
+
+export interface BillingPrice {
+  id: string;
+  productId: string;
+  active: boolean;
+  currency: string;
+  // Minor units (cents).
+  unitAmount: number;
+  // Absent for one-time prices.
+  interval?: BillingInterval;
+  intervalCount?: number;
+  lookupKey?: string;
+  metadata?: Record<string, unknown>;
+  livemode?: boolean;
+}
+
+export interface CreateProductInput {
+  name: string;
+  description?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface UpdateProductInput {
+  name?: string;
+  description?: string;
+  active?: boolean;
+  metadata?: Record<string, unknown>;
+}
+
+export interface CreatePriceInput {
+  productId: string;
+  currency: string;
+  // Minor units (cents).
+  unitAmount: number;
+  // Recurring interval; omit for a one-time price.
+  interval?: BillingInterval;
+  intervalCount?: number;
+  metadata?: Record<string, unknown>;
+  lookupKey?: string;
+  // Move `lookupKey` from the price that has it to this one (Stripe:
+  // `transfer_lookup_key`).
+  transferLookupKey?: boolean;
+  nickname?: string;
+}
+
+export interface ConfigurePortalInput {
+  // Update this configuration instead of creating a new one.
+  id?: string;
+  // Products and prices a customer may switch between.
+  products?: Array<{ productId: string; priceIds: string[] }>;
+  // Default true.
+  allowCancel?: boolean;
+  // Cancel now or at period end. Default "at_period_end".
+  cancelMode?: "immediately" | "at_period_end";
+  // Default true when `products` is non-empty.
+  allowSwitch?: boolean;
+  // Default true.
+  allowQuantityUpdate?: boolean;
+  prorationBehavior?: "create_prorations" | "none" | "always_invoice";
+  // Default true.
+  invoiceHistory?: boolean;
+  // Default true.
+  paymentMethodUpdate?: boolean;
+  returnUrl?: string;
+  headline?: string;
+  privacyPolicyUrl?: string;
+  termsOfServiceUrl?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface CreateWebhookEndpointInput {
+  url: string;
+  events: string[];
+  // Pin the payload version (Stripe: `api_version`).
+  apiVersion?: string;
+  description?: string;
+  metadata?: Record<string, unknown>;
+}
+
+// Optional product/price management, so prices can be created and edited from
+// an in-app admin instead of the provider dashboard. Prices are immutable at
+// every provider: change one by creating a new price and archiving the old.
+export interface BillingCatalog {
+  createProduct(input: CreateProductInput): Promise<BillingProduct>;
+  updateProduct(id: string, input: UpdateProductInput): Promise<BillingProduct>;
+  listProducts?(options?: { active?: boolean }): Promise<BillingProduct[]>;
+  createPrice(input: CreatePriceInput): Promise<BillingPrice>;
+  // Deactivate a price: existing subscriptions keep it, new checkouts can't use it.
+  archivePrice(id: string): Promise<void>;
+  listPrices?(productId: string, options?: { active?: boolean }): Promise<BillingPrice[]>;
+  // Hosted portal configuration (plan switching, cancellation, …).
+  configurePortal?(input: ConfigurePortalInput): Promise<{ id: string }>;
+  // Create a webhook endpoint; returns its signing secret (shown only once).
+  createWebhookEndpoint?(input: CreateWebhookEndpointInput): Promise<{ id: string; secret: string }>;
+}
+
 export interface BillingAdapter {
   readonly provider: BillingProviderName;
+
+  // Product/price management, where the adapter supports it.
+  readonly catalog?: BillingCatalog;
 
   createCustomer(input: CreateCustomerInput): Promise<BillingCustomer>;
   getCustomer(id: string): Promise<BillingCustomer | null>;
@@ -146,7 +287,11 @@ export interface BillingAdapter {
   reportUsage(input: ReportUsageInput): Promise<void>;
 
   // Hosted billing portal (where the provider offers one).
-  createPortalSession?(customerId: string, returnUrl: string): Promise<PortalSession>;
+  createPortalSession?(
+    customerId: string,
+    returnUrl: string,
+    options?: PortalSessionOptions
+  ): Promise<PortalSession>;
 
   // Webhooks
   verifyWebhook(payload: string, headers: Record<string, string>, secret: string): boolean;
