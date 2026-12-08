@@ -17,6 +17,7 @@ import {
   setImpersonationPredicate,
   setImpersonationUserResolver,
   createImpersonationMiddleware,
+  type ImpersonationOptions,
 } from "@/server/impersonation";
 import { listActiveSubscriptions, disconnectSubscription } from "@/resource/subscription";
 import { changelog } from "@/resource/changelog";
@@ -34,6 +35,7 @@ import {
   type AbuseProtectionInput,
 } from "@/abuse/config";
 import { configureClientIp, type TrustProxy, type ClientIpOptions } from "@/server/request";
+import { requestContextMiddleware } from "@/server/request-context";
 
 let sseDrainHookRegistered = false;
 
@@ -82,6 +84,14 @@ export interface CovaraOptions {
    * `maxSubscriptionsPerUser` only; anonymous ones against `maxSubscriptionsPerIP`.
    */
   sse?: AppSSELimits;
+  /**
+   * Honour the `x-covara-impersonate` header after auth. With `adminUI` on it is
+   * wired automatically (read-write, the admin UI's predicate); pass options
+   * here to change that (e.g. `{ mode: "read-only" }`) or `false` to turn it
+   * off. Without `adminUI`, pass `{ predicate, resolveUser, ... }` (or call
+   * setImpersonationPredicate / setImpersonationUserResolver) to enable it.
+   */
+  impersonation?: boolean | ImpersonationOptions;
 }
 
 export class CovaraApp extends Hono {
@@ -118,6 +128,10 @@ export class CovaraApp extends Hono {
         closeAllHandlers();
       });
     }
+
+    // First, so scopes and helpers can reach the request (getRequestContext,
+    // getApp) without being handed the Hono context.
+    this.use("*", requestContextMiddleware());
 
     if (options.cors) {
       this.use("*", cors(options.cors === true ? undefined : options.cors));
@@ -157,6 +171,15 @@ export class CovaraApp extends Hono {
       const authPath = options.auth.path ?? `${this.resourceBasePath}/auth`;
       this.route(authPath, options.auth.router);
       this.use("*", options.auth.middleware);
+    }
+
+    // Impersonation without the admin UI (e.g. a separate admin app): after
+    // auth, so it sees the real signed-in user.
+    if (!options.adminUI && options.impersonation) {
+      this.use(
+        "*",
+        createImpersonationMiddleware(options.impersonation === true ? {} : options.impersonation)
+      );
     }
 
     if (options.health !== false) {
@@ -202,7 +225,14 @@ export class CovaraApp extends Hono {
           } satisfies UserContext;
         });
       }
-      this.use("*", createImpersonationMiddleware());
+      if (options.impersonation !== false) {
+        this.use(
+          "*",
+          createImpersonationMiddleware(
+            typeof options.impersonation === "object" ? options.impersonation : {}
+          )
+        );
+      }
       this.route("/__covara", createAdminUI(adminConfig));
     }
 
