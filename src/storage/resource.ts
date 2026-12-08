@@ -38,7 +38,14 @@ import {
   resolveContentType,
   type ContentSniffingPolicy,
 } from "./sniff";
-import { DOWNLOAD_CSP, attachmentDisposition, safeResponseContentType } from "./http";
+import {
+  DOWNLOAD_CSP,
+  attachmentDisposition,
+  payloadTooLarge,
+  readBodyCapped,
+  safeResponseContentType,
+  streamBodyCapped,
+} from "./http";
 import { enqueueBlobDeletion, registerFileResource, settleBlobDeletion } from "./cleanup";
 import {
   mountResumableUploadRoutes,
@@ -387,9 +394,91 @@ export const useFileResource = <TConfig extends TableConfig>(
     });
   }
 
+  // --- Upload with a raw body: the request body is the file ---
+  // `POST /` with a non-multipart body and the filename in `X-Filename`
+  // (percent-encoded) or `?filename=`. Adapters with uploadStream (the R2
+  // binding) get the body as a stream capped at the size limit, so it's never
+  // held in memory; others get it buffered (still capped).
+  const uploadSizeLimit = (() => {
+    const limits = [maxFileSize || undefined, validation?.maxSize].filter(
+      (v): v is number => typeof v === "number"
+    );
+    return limits.length > 0 ? Math.min(...limits) : Number.POSITIVE_INFINITY;
+  })();
+
+  const rawFilename = (c: Context): string | null => {
+    const header = c.req.header("x-filename");
+    if (header) {
+      try {
+        return decodeURIComponent(header);
+      } catch {
+        return header;
+      }
+    }
+    return c.req.query("filename") || null;
+  };
+
+  const uploadRawBody = async (c: Context): Promise<Response | null> => {
+    const filename = rawFilename(c);
+    if (!filename || !c.req.raw.body) return null;
+    const declaredType = c.req.header("content-type")?.split(";")[0]?.trim() || null;
+    // Over the limit answers 413 on both raw paths (Content-Length precheck,
+    // or the stream crossing the cap mid-upload).
+    const tooLarge = (received?: number): unknown =>
+      payloadTooLarge(`File too large. Maximum size: ${uploadSizeLimit} bytes`, {
+        maxBytes: uploadSizeLimit,
+        ...(received !== undefined && { received }),
+      });
+
+    let key: string;
+    let mimeType: string;
+    let size: number;
+    if (typeof storage.uploadStream === "function") {
+      const body = await streamBodyCapped(c, uploadSizeLimit, {
+        peekBytes: SNIFF_BYTES,
+        onExceed: tooLarge,
+      });
+      mimeType = checkContent(declaredType, body.head, body.complete);
+      key = makeKey(filename, getUser(c)?.id);
+      try {
+        const result = await storage.uploadStream(key, body.stream, {
+          ...storedObjectOptions(filename, mimeType),
+          ...(body.contentLength !== undefined && { contentLength: body.contentLength }),
+        });
+        size = body.contentLength ?? result.size ?? body.bytesRead();
+      } catch (error) {
+        await settleBlobDeletion(resourceName, key).catch(() => undefined);
+        // The cap tripped mid-stream: surface the size error, not the storage one.
+        if (body.bytesRead() > uploadSizeLimit) throw tooLarge(body.bytesRead());
+        throw error;
+      }
+    } else {
+      const file = await readBodyCapped(c, uploadSizeLimit);
+      mimeType = checkContent(declaredType, file.subarray(0, SNIFF_BYTES), file.length <= SNIFF_BYTES);
+      key = makeKey(filename, getUser(c)?.id);
+      await storage.upload(key, file, storedObjectOptions(filename, mimeType));
+      size = file.length;
+    }
+
+    let created: Record<string, unknown>;
+    try {
+      created = await persistFile(c, { id: randomUUID(), key, filename, mimeType, size });
+    } catch (error) {
+      await settleBlobDeletion(resourceName, key).catch(() => undefined);
+      throw error;
+    }
+    return c.json(mask(created), 201);
+  };
+
   // --- Upload (custom create): multipart -> storage -> tracked create ---
   router.post("/", async (c) => {
     await requireCreate(c);
+
+    const contentType = c.req.header("content-type") || "";
+    if (!contentType.includes("multipart/form-data")) {
+      const raw = await uploadRawBody(c);
+      if (raw) return raw;
+    }
 
     const parsed = await parseMultipartFormData(c);
     if (!parsed) {

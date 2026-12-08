@@ -21,6 +21,10 @@ export interface UploadOptions {
   customMetadata?: Record<string, string>;
 }
 
+export interface StreamUploadOptions extends UploadOptions {
+  contentLength?: number;
+}
+
 export interface UploadResult {
   key: string;
   url?: string;
@@ -78,6 +82,16 @@ export interface StorageAdapter {
     key: string,
     data: Buffer | Readable,
     options?: UploadOptions
+  ): Promise<UploadResult>;
+
+  // Optional streaming upload. Adapters that implement it (the R2 binding)
+  // let an upload flow through the server without being buffered in memory.
+  // `contentLength`, when known, is the exact number of bytes the stream
+  // carries; R2 needs it to stream (without it the adapter buffers).
+  uploadStream?(
+    key: string,
+    stream: ReadableStream<Uint8Array>,
+    options?: StreamUploadOptions
   ): Promise<UploadResult>;
 
   download(key: string): Promise<Buffer>;

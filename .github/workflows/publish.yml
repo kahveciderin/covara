@@ -83,6 +83,11 @@ jobs:
       - if: steps.v.outputs.new == 'true'
         run: pnpm test
 
+      # The workerd smoke test (Miniflare, local only): a release that breaks
+      # under Cloudflare Workers must not publish.
+      - if: steps.v.outputs.new == 'true'
+        run: pnpm test:workers
+
       # --ignore-scripts: prepublishOnly would rebuild and rerun the whole suite a second
       # time; the steps above already did both against this exact checkout.
       - if: steps.v.outputs.new == 'true'

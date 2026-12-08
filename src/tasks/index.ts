@@ -55,7 +55,19 @@ export type { RecurringManager } from "./recurring";
 export {
   createCloudflareQueueProducer,
   createQueueConsumer,
+  TaskTimeoutError,
 } from "./cloudflare-queues";
+
+export {
+  createTaskStatusHandler,
+  mountTaskStatusRoutes,
+  toTaskStatusView,
+} from "./status-route";
+export type {
+  TaskStatusRouteOptions,
+  TaskStatusView,
+  TaskStatusAuthorize,
+} from "./status-route";
 export type {
   CloudflareQueueProducer,
   QueueConsumer,
@@ -65,6 +77,7 @@ export type {
   MessageBatchLike,
   QueueTaskMessage,
   QueueSendOptions,
+  CloudflareQueueProducerOptions,
 } from "./cloudflare-queues";
 
 export { calculateBackoff, shouldRetry, resolveRetryDelay } from "./retry";
