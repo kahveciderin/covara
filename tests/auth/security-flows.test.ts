@@ -362,3 +362,18 @@ describe("Auth Security Flows", () => {
     });
   });
 });
+
+describe("CSRF token cookie across subdomains", () => {
+  it("sets the token cookie on the configured domain, host-only by default", async () => {
+    const { issueCsrfToken } = await import("@/auth/csrf");
+    const { Hono } = await import("hono");
+    const app = new Hono();
+    app.get("/shared", (c) => c.json({ token: issueCsrfToken(c, { cookieOptions: { domain: ".gsbs.test" } }) }));
+    app.get("/host", (c) => c.json({ token: issueCsrfToken(c) }));
+    const shared = (await app.request("/shared")).headers.getSetCookie()[0];
+    expect(shared).toMatch(/^csrf_token=/);
+    expect(shared).toMatch(/Domain=\.gsbs\.test/i);
+    const host = (await app.request("/host")).headers.getSetCookie()[0];
+    expect(host).not.toMatch(/Domain=/i);
+  });
+});

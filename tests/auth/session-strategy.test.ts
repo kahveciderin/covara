@@ -55,6 +55,37 @@ describe("session strategies decouple persistence from credential validation", (
     expect(((await me.json()) as { user: { id: string } | null }).user?.id).toBe("u-1");
   });
 
+  it("cookieSession: a session shared across subdomains is cleared on logout with its domain", async () => {
+    const { router, middleware } = useAuth({
+      session: cookieSession({
+        getUserById,
+        store: new InMemorySessionStore(),
+        cookieOptions: { domain: ".gsbs.test" },
+      }),
+      login: { validateCredentials },
+    });
+    const app = new Hono();
+    app.route("/api/auth", router);
+    app.use("*", middleware);
+
+    const login = await app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "a@b.com", password: "pw" }),
+    });
+    const set = login.headers.getSetCookie().find((c) => c.startsWith("session="))!;
+    expect(set).toMatch(/Domain=\.gsbs\.test/i);
+
+    const logout = await app.request("/api/auth/logout", {
+      method: "POST",
+      headers: { cookie: cookieOf(login, "session") },
+    });
+    const cleared = logout.headers.getSetCookie().find((c) => c.startsWith("session="))!;
+    expect(cleared).toMatch(/Max-Age=0/i);
+    expect(cleared).toMatch(/Domain=\.gsbs\.test/i);
+    expect(cleared).toMatch(/Path=\//);
+  });
+
   it("jwtSession: password login returns a bearer token, /me validates it, /refresh rotates", async () => {
     const refreshStore = new InMemorySessionStore();
     const { router, middleware } = useAuth({

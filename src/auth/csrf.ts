@@ -18,6 +18,9 @@ export interface CsrfOptions {
     sameSite?: "strict" | "lax" | "none";
     path?: string;
     maxAge?: number;
+    // Share the token across subdomains, e.g. ".example.com", when pages on
+    // one subdomain call an API on another (match the session cookie's domain).
+    domain?: string;
   };
   skip?: (c: Context) => boolean;
   message?: string;
@@ -48,6 +51,7 @@ export const issueCsrfToken = (c: Context, options: CsrfOptions = {}): string =>
     path: options.cookieOptions?.path ?? "/",
     maxAge: options.cookieOptions?.maxAge,
   };
+  if (options.cookieOptions?.domain) cookieOptions.domain = options.cookieOptions.domain;
   setCookie(c, cookieName, token, cookieOptions);
   return token;
 };

@@ -157,7 +157,13 @@ export const cookieSession = (options: CookieSessionOptions): SessionStrategy =>
         await activity.settle(sessionId);
         await store.delete(sessionId);
       }
-      deleteCookie(c, cookieName, { path: cookieOptions.path });
+      // A deletion only matches the cookie it was set with: same path and
+      // domain (e.g. ".example.com" for a session shared across subdomains).
+      deleteCookie(c, cookieName, {
+        path: cookieOptions.path,
+        domain: cookieOptions.domain,
+        secure: cookieOptions.secure,
+      });
     },
 
     async invalidateUserSessions(userId, exceptSessionId) {
@@ -438,7 +444,11 @@ export const fromAuthAdapter = (
     const credentials = adapter.extractCredentials(c);
     const token = credentials?.sessionId ?? credentials?.token;
     if (token) await adapter.invalidateSession(token);
-    deleteCookie(c, cookie.name);
+    deleteCookie(c, cookie.name, {
+      path: cookie.options.path,
+      domain: cookie.options.domain,
+      secure: cookie.options.secure,
+    });
     deleteCookie(c, "connect.sid");
     deleteCookie(c, "session");
   },
