@@ -96,4 +96,12 @@ describe.skipIf(!baseUrl)("Stripe adapter against stripe-mock", () => {
     await catalog.archivePromotionCode!(promo.id);
     await stripe.createCheckout({ mode: "subscription", items: [{ priceId: "price_123" }], successUrl: "https://app.test/ok", promotionCodeId: "promo_123" });
   });
+
+  it("accepts the webhook endpoint primitives", async () => {
+    const created = await catalog.createWebhookEndpoint!({ url: "https://app.test/hook", events: ["invoice.paid"], apiVersion: STRIPE_RECOMMENDED_API_VERSION, metadata: { platform: "vedulo" } });
+    await catalog.getWebhookEndpoint!(created.id);
+    await catalog.listWebhookEndpoints!({ metadata: { platform: "vedulo" } });
+    await catalog.updateWebhookEndpoint!(created.id, { url: "https://app.test/hook2", events: ["invoice.paid", "invoice.payment_failed"], disabled: false, description: "d", metadata: { v: "2" } });
+    await catalog.deleteWebhookEndpoint!(created.id);
+  });
 });

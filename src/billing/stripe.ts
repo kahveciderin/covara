@@ -17,6 +17,10 @@ import {
   RefundInput,
   BillingAccountInfo,
   CatalogListOptions,
+  BillingWebhookEndpoint,
+  EnsureWebhookEndpointInput,
+  EnsureWebhookEndpointResult,
+  UpdateWebhookEndpointInput,
   BillingCoupon,
   BillingPromotionCode,
   CreateCouponInput,
@@ -37,6 +41,7 @@ import {
   SubscriptionPage,
 } from "./types";
 import { clampPageSize, collectAllPages } from "./pagination";
+import { ensureWebhookEndpoint } from "./webhook-endpoints";
 
 export interface StripeAdapterConfig {
   apiKey: string;
@@ -270,6 +275,31 @@ interface StripePromotionCode {
   metadata?: Record<string, string>;
 }
 
+interface StripeWebhookEndpoint {
+  id: string;
+  url: string;
+  enabled_events?: string[];
+  status?: string;
+  api_version?: string | null;
+  description?: string | null;
+  metadata?: Record<string, string>;
+  secret?: string;
+  deleted?: boolean;
+}
+
+const mapWebhookEndpoint = (endpoint: StripeWebhookEndpoint): BillingWebhookEndpoint => {
+  const out: BillingWebhookEndpoint = {
+    id: endpoint.id,
+    url: endpoint.url,
+    events: endpoint.enabled_events ?? [],
+    status: endpoint.status === "disabled" ? "disabled" : "enabled",
+    metadata: endpoint.metadata ?? {},
+  };
+  if (endpoint.api_version) out.apiVersion = endpoint.api_version;
+  if (endpoint.description) out.description = endpoint.description;
+  return out;
+};
+
 const mapCoupon = (coupon: StripeCoupon): BillingCoupon => {
   const out: BillingCoupon = {
     id: coupon.id,
@@ -457,6 +487,11 @@ export class StripeBillingAdapter implements BillingAdapter {
       listPrices: (productId, options) => this.listPrices(productId, options),
       configurePortal: (input) => this.configurePortal(input),
       createWebhookEndpoint: (input) => this.createWebhookEndpoint(input),
+      getWebhookEndpoint: (id) => this.getWebhookEndpoint(id),
+      listWebhookEndpoints: (options) => this.listWebhookEndpoints(options),
+      updateWebhookEndpoint: (id, input) => this.updateWebhookEndpoint(id, input),
+      deleteWebhookEndpoint: (id) => this.deleteWebhookEndpoint(id),
+      ensureWebhookEndpoint: (input) => this.ensureWebhookEndpoint(input),
       createCoupon: (input) => this.createCoupon(input),
       deleteCoupon: (id) => this.deleteCoupon(id),
       listCoupons: (options) => this.listCoupons(options),
@@ -978,18 +1013,61 @@ export class StripeBillingAdapter implements BillingAdapter {
 
   private async createWebhookEndpoint(
     input: CreateWebhookEndpointInput
-  ): Promise<{ id: string; secret: string }> {
+  ): Promise<{ id: string; secret: string; endpoint: BillingWebhookEndpoint }> {
     const body: FormObject = { url: input.url, enabled_events: input.events };
     if (input.apiVersion) body.api_version = input.apiVersion;
     if (input.description) body.description = input.description;
     const metadata = this.meta(input.metadata);
     if (metadata) body.metadata = metadata;
-    const endpoint = (await this.request<{ id: string; secret: string }>(
+    const endpoint = (await this.request<StripeWebhookEndpoint & { secret: string }>(
       "POST",
       "/webhook_endpoints",
       body
     ))!;
-    return { id: endpoint.id, secret: endpoint.secret };
+    return { id: endpoint.id, secret: endpoint.secret, endpoint: mapWebhookEndpoint(endpoint) };
+  }
+
+  private async getWebhookEndpoint(id: string): Promise<BillingWebhookEndpoint | null> {
+    const endpoint = await this.request<StripeWebhookEndpoint>(
+      "GET",
+      `/webhook_endpoints/${encodeURIComponent(id)}`,
+      undefined,
+      true
+    );
+    return endpoint && !endpoint.deleted ? mapWebhookEndpoint(endpoint) : null;
+  }
+
+  private async listWebhookEndpoints(options?: {
+    metadata?: Record<string, string>;
+  }): Promise<BillingWebhookEndpoint[]> {
+    return (await this.listAll<StripeWebhookEndpoint>("/webhook_endpoints"))
+      .filter((e) => matchesMetadata(e.metadata, options?.metadata))
+      .map(mapWebhookEndpoint);
+  }
+
+  private async updateWebhookEndpoint(
+    id: string,
+    input: UpdateWebhookEndpointInput
+  ): Promise<BillingWebhookEndpoint> {
+    const body: FormObject = {};
+    if (input.url !== undefined) body.url = input.url;
+    if (input.events !== undefined) body.enabled_events = input.events;
+    if (input.disabled !== undefined) body.disabled = input.disabled;
+    if (input.description !== undefined) body.description = input.description;
+    const metadata = this.meta(input.metadata);
+    if (metadata) body.metadata = metadata;
+    return mapWebhookEndpoint(
+      (await this.request<StripeWebhookEndpoint>("POST", `/webhook_endpoints/${encodeURIComponent(id)}`, body))!
+    );
+  }
+
+  private async deleteWebhookEndpoint(id: string): Promise<void> {
+    // Already gone is fine: the goal is that it doesn't exist.
+    await this.request("DELETE", `/webhook_endpoints/${encodeURIComponent(id)}`, undefined, true);
+  }
+
+  private ensureWebhookEndpoint(input: EnsureWebhookEndpointInput): Promise<EnsureWebhookEndpointResult> {
+    return ensureWebhookEndpoint(this.catalog, input);
   }
 
   verifyWebhook(payload: string, headers: Record<string, string>, secret: string): boolean {

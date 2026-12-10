@@ -198,7 +198,25 @@ await billing.catalog.deleteCoupon!(coupon.id);        // existing redemptions k
 
 `createCoupon` takes exactly one of `percentOff` or `amountOff` + `currency`. To apply a code up front instead of letting customers type it, pass `promotionCodeId` to `checkout`/`checkoutPlan` (not together with `allowPromotionCodes`). Stripe `2025-09-30.clover` changed how a promotion code names its coupon; the adapter sends the shape of your pinned `apiVersion`, and tries both when none is pinned.
 
-**Webhook endpoint.** `catalog.createWebhookEndpoint({ url, events, apiVersion })` returns `{ id, secret }`. Stripe shows the secret only at creation: store it as your `webhookSecret`.
+**Webhook endpoint.** Set it up from the app, e.g. when an admin pastes the Stripe key:
+
+```typescript
+import { STRIPE_WEBHOOK_EVENTS, STRIPE_RECOMMENDED_API_VERSION } from "covara/billing";
+
+const result = await billing.catalog.ensureWebhookEndpoint!({
+  url: "https://app.acme.com/api/billing/webhook/test",
+  events: [...STRIPE_WEBHOOK_EVENTS],
+  apiVersion: STRIPE_RECOMMENDED_API_VERSION,
+  metadata: { platform: "acme", mode: "test" },
+  knownId: settings.webhookEndpointId,      // what you stored last time
+  haveSecret: Boolean(settings.webhookSecret),
+});
+if (result.secret) await saveWebhook({ id: result.id, secret: result.secret }); // only on "created"
+```
+
+It's idempotent: `action` is `"unchanged"`, `"updated"` (url, events, a disabled endpoint, description or metadata fixed in place) or `"created"`. It finds the stored endpoint by `knownId`, else one with the same `url` and every key of `metadata`. Stripe reveals the signing secret only when an endpoint is created, so an endpoint whose secret you don't hold, or whose `apiVersion` differs (Stripe can't change it), is deleted and created again (`replacedId` names the old one; delete runs before create, so a retry never leaves two). Endpoints of other apps on the same account (another url or metadata) aren't touched. It's also exported as `ensureWebhookEndpoint(catalog, input)` for any catalog with the primitives: `getWebhookEndpoint` (null when gone), `listWebhookEndpoints({ metadata })`, `updateWebhookEndpoint(id, { url, events, disabled, description, metadata })`, `deleteWebhookEndpoint` and `createWebhookEndpoint` (returns `{ id, secret, endpoint }`).
+
+`STRIPE_WEBHOOK_EVENTS` lists the events the adapter handles: `checkout.session.completed`, `customer.subscription.created|updated|deleted`, `invoice.paid` and `invoice.payment_failed`. Don't also subscribe to `invoice.payment_succeeded`: it and `invoice.paid` both become `payment.succeeded`, with different event ids, so plan credits would be granted twice.
 
 ## Subscriptions & usage
 

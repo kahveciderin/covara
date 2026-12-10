@@ -2,6 +2,13 @@
 
 Every release of the `covara` package. **Security** marks fixes for vulnerabilities; **Breaking** marks changes that can need action when you upgrade. Versions before 0.17.0 are only in the git history.
 
+## 0.26.0
+
+**Added**
+- Stripe webhook endpoint management on the catalog: `getWebhookEndpoint` (null when gone), `listWebhookEndpoints({ metadata })`, `updateWebhookEndpoint`, `deleteWebhookEndpoint`. `createWebhookEndpoint` also returns the `endpoint`.
+- `catalog.ensureWebhookEndpoint({ url, events, apiVersion?, description?, metadata?, knownId?, haveSecret })` (also exported as `ensureWebhookEndpoint(catalog, input)`): an idempotent setup that returns `{ action: "created" | "updated" | "unchanged", id, secret?, replacedId?, endpoint }`. It updates drift in place. When the secret isn't held, or the api version differs, it deletes and re-creates the endpoint, since Stripe shows a secret only on create.
+- `STRIPE_WEBHOOK_EVENTS`: the events the Stripe adapter handles. `invoice.payment_succeeded` is deliberately left out, because with `invoice.paid` it would grant plan credits twice.
+
 ## 0.25.0
 
 **Added**

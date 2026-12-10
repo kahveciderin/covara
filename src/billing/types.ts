@@ -307,6 +307,48 @@ export interface CreatePromotionCodeInput {
   metadata?: Record<string, unknown>;
 }
 
+export interface BillingWebhookEndpoint {
+  id: string;
+  url: string;
+  events: string[];
+  status: "enabled" | "disabled";
+  // Fixed at creation (Stripe can't change it later).
+  apiVersion?: string;
+  description?: string;
+  metadata: Record<string, string>;
+}
+
+export interface UpdateWebhookEndpointInput {
+  url?: string;
+  events?: string[];
+  disabled?: boolean;
+  description?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface EnsureWebhookEndpointInput {
+  url: string;
+  events: string[];
+  apiVersion?: string;
+  description?: string;
+  metadata?: Record<string, string>;
+  // The endpoint id you stored last time.
+  knownId?: string;
+  // Whether you hold that endpoint's signing secret. Stripe only reveals it on
+  // create, so without it the endpoint is deleted and created again.
+  haveSecret: boolean;
+}
+
+export interface EnsureWebhookEndpointResult {
+  action: "created" | "updated" | "unchanged";
+  id: string;
+  // Only on "created": store it as the webhook secret.
+  secret?: string;
+  // The endpoint deleted to make way for this one, if any.
+  replacedId?: string;
+  endpoint: BillingWebhookEndpoint;
+}
+
 export interface CatalogListOptions {
   active?: boolean;
   metadata?: Record<string, string>;
@@ -336,8 +378,16 @@ export interface BillingCatalog {
   createPromotionCode?(input: CreatePromotionCodeInput): Promise<BillingPromotionCode>;
   archivePromotionCode?(id: string): Promise<void>;
   listPromotionCodes?(options?: CatalogListOptions & { couponId?: string; code?: string }): Promise<BillingPromotionCode[]>;
+  getWebhookEndpoint?(id: string): Promise<BillingWebhookEndpoint | null>;
+  listWebhookEndpoints?(options?: { metadata?: Record<string, string> }): Promise<BillingWebhookEndpoint[]>;
+  updateWebhookEndpoint?(id: string, input: UpdateWebhookEndpointInput): Promise<BillingWebhookEndpoint>;
+  deleteWebhookEndpoint?(id: string): Promise<void>;
+  // Create, fix or replace the endpoint so it matches `input`; idempotent.
+  ensureWebhookEndpoint?(input: EnsureWebhookEndpointInput): Promise<EnsureWebhookEndpointResult>;
   // Create a webhook endpoint; returns its signing secret (shown only once).
-  createWebhookEndpoint?(input: CreateWebhookEndpointInput): Promise<{ id: string; secret: string }>;
+  createWebhookEndpoint?(
+    input: CreateWebhookEndpointInput
+  ): Promise<{ id: string; secret: string; endpoint?: BillingWebhookEndpoint }>;
 }
 
 // A charge on the customer (Stripe: a Charge).
