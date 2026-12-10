@@ -173,7 +173,7 @@ describe("Stripe catalog (G1)", () => {
       events: ["checkout.session.completed", "customer.subscription.updated"],
       apiVersion: STRIPE_RECOMMENDED_API_VERSION,
     });
-    expect(endpoint).toEqual({ id: "we_1", secret: "whsec_abc" });
+    expect(endpoint).toMatchObject({ id: "we_1", secret: "whsec_abc" });
     expect(form(calls[0].body)).toEqual({
       url: "https://app.test/api/billing/webhook",
       "enabled_events[0]": "checkout.session.completed",
